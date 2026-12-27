@@ -21,7 +21,7 @@ export default function RunReportModal({ run, onClose }) {
         <div className="flex items-start justify-between gap-4">
           <div>
             <h2 className="text-lg font-bold text-slate-900 dark:text-white">Payroll report — {run.client?.name} ({run.month}/{run.year})</h2>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">Run status: {run.status.replace(/_/g, ' ')}{s?.run.sourceFileName ? ` · from sheet "${s.run.sourceFileName}"` : ''}</p>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">Run status: {run.status.replace(/_/g, ' ')}{s?.run.sourceFileName ? ` · from sheet "${s.run.sourceFileName}"` : ''}{s?.run.sheetConfirmedAt ? ` · preview confirmed ${new Date(s.run.sheetConfirmedAt).toLocaleString('en-NG')}` : ''}</p>
           </div>
           <div className="flex gap-2">
             <button onClick={() => exportIt('xlsx')} className="btn-secondary text-xs">Export Excel</button>
@@ -70,7 +70,7 @@ export default function RunReportModal({ run, onClose }) {
                 </div>
               </div>
             ) : (
-              <p className="text-xs text-slate-400">Employer costs, management fees and VAT appear for runs created from an uploaded payroll sheet.</p>
+              <p className="text-xs text-slate-400">Employer costs, management fees and VAT appear once this client's rates are set in Payroll → Client Settings (or when they come from an uploaded sheet).</p>
             )}
 
             <div>

@@ -91,6 +91,11 @@ enum PayrollRunStatus {
   REJECTED
 }
 
+enum PayrollMode {
+  CALCULATED // payroll is computed in the HRIS from salary structures, attendance and statutory settings
+  SHEET      // payroll comes from an uploaded sheet; the HRIS only checks and extracts the figures
+}
+
 enum RemittanceType {
   PAYE
   PENSION
@@ -309,7 +314,7 @@ model Client {
   wallet          Wallet?
   attendanceRule  AttendanceRule?
   payrollRuns     PayrollRun[]
-  sheetRates      PayrollSheetRates?
+  payrollConfig   ClientPayrollConfig?
   remittances     StatutoryRemittance[]
   createdAt DateTime @default(now())
 }
@@ -508,6 +513,9 @@ model PayrollRun {
   sourceFileName String?
   uploadedAt     DateTime?
   uploadedById   String?
+  // The uploader ticked "I have previewed this sheet and confirm the figures" before it was imported
+  sheetConfirmedById String?
+  sheetConfirmedAt   DateTime?
 
   createdAt   DateTime @default(now())
   payslips    Payslip[]
@@ -759,13 +767,31 @@ model Notification {
 // PAYROLL SHEET RATES + STATUTORY REMITTANCES (PAYE / PENSION)
 // ==========================================================
 
-// Per-client percentages used by the payroll sheet: how gross splits into components, employee/employer
-// pension %, ITF, NSITF, group life, management fee and VAT.
-model PayrollSheetRates {
-  id          String   @id @default(uuid())
-  clientId    String   @unique
-  client      Client   @relation(fields: [clientId], references: [id])
-  rates       Json
+// Per-client payroll configuration. Nothing here has a built-in default: a client only gets employer
+// costs / invoice amounts once its own rates are filled in.
+model ClientPayrollConfig {
+  id          String      @id @default(uuid())
+  clientId    String      @unique
+  client      Client      @relation(fields: [clientId], references: [id])
+  mode        PayrollMode @default(CALCULATED)
+
+  // PenCom employer code printed on the pension schedule
+  employerCode String?
+
+  // Employer costs (percent). Empty / 0 = not applicable for this client.
+  erPensionPct  Float?  // of Basic + Housing + Transport
+  itfPct        Float?  // of payable gross
+  nsitfPct      Float?  // of payable gross
+  groupLifePct  Float?  // of payable gross
+
+  // Service charge to the client. invoiceBasis: NET | GROSS | EMOLUMENT (gross + employer costs)
+  mgmtFeePct    Float?
+  invoiceBasis  String  @default("EMOLUMENT")
+  vatPct        Float?  // of the management fee
+
+  // How a gross salary is split into components when someone is paid from gross only (percent per component key)
+  componentSplit Json?
+
   updatedById String?
   updatedAt   DateTime @updatedAt
 }
@@ -802,6 +828,7 @@ model StatutoryRemittanceLine {
   status       RemittanceLineStatus
   hasValidId   Boolean              @default(false)
   note         String?
+  meta         Json?
   createdAt    DateTime             @default(now())
 
   @@index([remittanceId])

@@ -1,13 +1,16 @@
-import { computePayslip } from './payrollEngine.js';
 import { norm, toNumber } from './tabular.js';
+import { payeProblem, rsaProblem } from './statutoryIds.js';
 
 /**
- * PAYROLL SHEET
- * -------------
- * The admin downloads a template (any subset of the columns below), fills it, and uploads it. The system
- * matches every row to an employee by Employee Code, then recomputes everything itself — any calculated
- * columns in an uploaded file (Net Salary, Management fees, …) are ignored, so the numbers always come from
- * one place. Percent rates (component split, pensions, ITF, NSITF, management fee, VAT) live per client.
+ * PAYROLL SHEET (extract-only)
+ * ----------------------------
+ * For clients whose payroll is prepared outside the HRIS (many staff), the uploaded sheet is the source of truth.
+ * The HRIS does NOT recalculate anything here. For every row it:
+ *   - matches the employee by Employee Code,
+ *   - takes the figures exactly as uploaded (a blank cell means 0),
+ *   - runs sanity checks that only ever produce warnings (the figures are never changed),
+ *   - lets the uploader confirm they previewed the sheet, then stores the figures for payment, summaries and history.
+ * Clients with few staff skip all of this and are calculated in the HRIS from their salary structures and settings.
  */
 
 export const round2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
@@ -26,12 +29,13 @@ export const COMPONENTS = [
   { key: 'domestic', header: 'Domestic', label: 'Domestic' },
 ];
 
-// Columns the admin can put in the template. `group` drives the checklist in the UI.
+// Every column of the business's own payroll sheet. `group` drives the checklist when building a template.
 export const INPUT_COLUMNS = [
   { key: 'employeeCode', header: 'Employee Code', group: 'Identity', locked: true, synonyms: ['employeecode', 'empcode', 'staffid', 'staffno', 'employeeid', 'staffnumber', 'code'] },
   { key: 'employeeName', header: 'Employee Name', group: 'Identity', locked: true, synonyms: ['employeename', 'name', 'fullname', 'staffname'] },
   { key: 'annualGross', header: 'Annual Gross', group: 'Pay', synonyms: ['annualgross', 'annualgrosssalary'] },
   { key: 'monthlyGross', header: 'Gross Salary', group: 'Pay', synonyms: ['grosssalary', 'monthlygross', 'gross', 'monthlygrosssalary'] },
+  { key: 'payableGross', header: 'Payable Gross Salary', group: 'Pay', synonyms: ['payablegrosssalary', 'payablegross'] },
   ...COMPONENTS.map((c) => ({
     key: c.key,
     header: c.header,
@@ -40,66 +44,24 @@ export const INPUT_COLUMNS = [
   })),
   { key: 'daysInMonth', header: 'No of Days', group: 'Attendance', synonyms: ['noofdays', 'daysinmonth', 'requireddays', 'workingdays'] },
   { key: 'daysWorked', header: 'No of days worked', group: 'Attendance', synonyms: ['noofdaysworked', 'daysworked', 'dayspresent'] },
+  { key: 'dailyGrossRate', header: 'Daily Gross Rate', group: 'Attendance', synonyms: ['dailygrossrate'] },
   { key: 'eePension', header: 'EE pension', group: 'Deductions', synonyms: ['eepension', 'employeepension', 'employeepensioncontribution'] },
   { key: 'paye', header: 'PAYE', group: 'Deductions', synonyms: ['paye', 'tax', 'incometax'] },
   { key: 'leaveDeduction', header: 'Leave Deduction', group: 'Deductions', synonyms: ['leavededuction'] },
   { key: 'thirteenthDeduction', header: '13th Month Deduction', group: 'Deductions', synonyms: ['13thmonth', '13thmonthdeduction'] },
   { key: 'otherDeductions', header: 'Other Deductions', group: 'Deductions', synonyms: ['otherdeductions', 'otherdeduction'] },
+  { key: 'totalDeduction', header: 'Total deduction', group: 'Deductions', synonyms: ['totaldeduction', 'totaldeductions'] },
+  { key: 'netSalary', header: 'Net Salary', group: 'Deductions', required: true, synonyms: ['netsalary', 'netpay'] },
+  { key: 'employerPension', header: "Employer's pension", group: 'Employer costs', synonyms: ['employerspension', 'employerpension', 'erpension', 'employerspension10ofbht'] },
+  { key: 'itf', header: 'ITF', group: 'Employer costs', synonyms: ['itf'] },
+  { key: 'nsitf', header: 'NSITF', group: 'Employer costs', synonyms: ['nsitf'] },
   { key: 'groupLife', header: 'Group Life Insurance', group: 'Employer costs', synonyms: ['grouplifeinsurance', 'grouplife'] },
+  { key: 'totalAdditions', header: 'Total addition provision', group: 'Employer costs', synonyms: ['totaladditionprovision', 'totaladditions'] },
+  { key: 'totalEmolument', header: 'Total Employee Emolument', group: 'Invoice to client', synonyms: ['totalemployeeemolument', 'totalemolument'] },
+  { key: 'managementFees', header: 'Management fees', group: 'Invoice to client', synonyms: ['managementfees', 'managementfee'] },
+  { key: 'vat', header: 'VAT', group: 'Invoice to client', synonyms: ['vat', 'vat75ofservicecharge'] },
+  { key: 'payableToProvider', header: 'Amount payable to service provider', group: 'Invoice to client', synonyms: ['amountpayabletoserviceprovider'] },
 ];
-
-export const DEFAULT_RATES = {
-  split: { basic: 30, housing: 20, transport: 10, feeding: 20, bonus13th: 3, utility: 13, leave: 4, entertainment: 0, furniture: 0, education: 0, domestic: 0 },
-  eePensionPct: 8,
-  erPensionPct: 10,
-  itfPct: 1,
-  nsitfPct: 1,
-  groupLifePct: 0,
-  mgmtFeePct: 12,
-  vatPct: 7.5,
-};
-
-// Labels used on the "Rates" sheet of the template. label -> setter
-const RATE_LABELS = [
-  ...COMPONENTS.map((c) => ({ label: `${c.label} % of gross`, get: (r) => r.split[c.key], set: (r, v) => { r.split[c.key] = v; } })),
-  { label: 'Employee pension % of BHT', get: (r) => r.eePensionPct, set: (r, v) => { r.eePensionPct = v; } },
-  { label: 'Employer pension % of BHT', get: (r) => r.erPensionPct, set: (r, v) => { r.erPensionPct = v; } },
-  { label: 'ITF % of gross', get: (r) => r.itfPct, set: (r, v) => { r.itfPct = v; } },
-  { label: 'NSITF % of gross', get: (r) => r.nsitfPct, set: (r, v) => { r.nsitfPct = v; } },
-  { label: 'Group life % of gross', get: (r) => r.groupLifePct, set: (r, v) => { r.groupLifePct = v; } },
-  { label: 'Management fee % of total emolument', get: (r) => r.mgmtFeePct, set: (r, v) => { r.mgmtFeePct = v; } },
-  { label: 'VAT % of management fee', get: (r) => r.vatPct, set: (r, v) => { r.vatPct = v; } },
-];
-
-export function mergeRates(saved) {
-  const base = JSON.parse(JSON.stringify(DEFAULT_RATES));
-  if (saved && typeof saved === 'object') {
-    Object.assign(base.split, saved.split || {});
-    for (const k of ['eePensionPct', 'erPensionPct', 'itfPct', 'nsitfPct', 'groupLifePct', 'mgmtFeePct', 'vatPct']) {
-      if (typeof saved[k] === 'number') base[k] = saved[k];
-    }
-  }
-  return base;
-}
-
-export const ratesToRows = (rates) => RATE_LABELS.map((l) => [l.label, l.get(rates)]);
-
-/** Reads the "Rates" sheet (label/value rows). Returns rates or null if the sheet isn't there. */
-export function ratesFromRows(rows, current) {
-  if (!rows?.length) return null;
-  const rates = mergeRates(current);
-  let found = 0;
-  const byLabel = new Map(RATE_LABELS.map((l) => [norm(l.label), l]));
-  for (const row of rows) {
-    const def = byLabel.get(norm(row[0]));
-    const val = toNumber(row[1]);
-    if (def && val != null && val >= 0 && val <= 100) {
-      def.set(rates, val);
-      found += 1;
-    }
-  }
-  return found ? rates : null;
-}
 
 /** Maps a header row to column keys. Handles legacy sheets that repeat "Leave" / "Gross Salary". */
 export function mapHeaders(headerRow) {
@@ -112,7 +74,7 @@ export function mapHeaders(headerRow) {
     if (!n) return;
     let key = bySyn.get(n);
     if (key && seen.has(key)) {
-      // second "Leave" is the deduction; second "13th Month" etc. is ignored
+      // a second "Leave" column is the deduction; any other repeat (e.g. a second "Gross Salary") is ignored
       key = key === 'leave' ? 'leaveDeduction' : null;
       if (key && seen.has(key)) key = null;
     }
@@ -134,166 +96,133 @@ export function parseRow(row, map) {
   return out;
 }
 
-const n0 = (v) => (v == null || Number.isNaN(v) ? 0 : v);
+const z = (v) => (v == null || Number.isNaN(v) ? 0 : v);
+const TOL = 1; // ₦1 tolerance on arithmetic checks
 
 /**
- * Computes one employee's row. Returns { errors, warnings, values, payslipData }.
- * `defaults.daysInMonth` / `defaults.daysWorked` come from the client's attendance rule and the employee's
- * attendance records, used when the sheet leaves those cells blank.
+ * Extracts one employee's row. The figures are taken exactly as uploaded; blank = 0.
+ * Returns { errors, warnings, flags, values, payslipData }. Errors skip the row; warnings never change anything.
+ * `attendance` = { daysWorked, daysInMonth, hasRecords } from the HRIS attendance records (comparison only).
  */
-export async function computeSheetRow({ row, rates, clientId, asOfDate, defaults = {} }) {
+export function extractSheetRow({ row, employee, attendance = {} }) {
   const errors = [];
   const warnings = [];
+  const flags = {};
 
-  // ---- earnings
+  if (row.netSalary == null) errors.push('Net Salary is blank — it is the amount that gets paid, so it is required.');
+
   const comps = {};
-  COMPONENTS.forEach((c) => { comps[c.key] = n0(row[c.key]); });
-  if (Object.values(comps).some((v) => v < 0)) errors.push('Pay components cannot be negative.');
-  const compSum = Object.values(comps).reduce((a, b) => a + b, 0);
-  const statedGross = row.monthlyGross != null ? row.monthlyGross : row.annualGross != null ? row.annualGross / 12 : null;
+  COMPONENTS.forEach((c) => { comps[c.key] = z(row[c.key]); });
+  const componentSum = round2(Object.values(comps).reduce((a, b) => a + b, 0));
+  const monthlyGross = row.monthlyGross != null ? row.monthlyGross : row.annualGross != null ? round2(row.annualGross / 12) : null;
 
-  let gross;
-  if (compSum > 0) {
-    gross = round2(compSum);
-    if (statedGross != null && Math.abs(statedGross - gross) > 1) {
-      warnings.push(`Components add up to ${gross.toLocaleString()} but Gross Salary says ${round2(statedGross).toLocaleString()} — components were used.`);
-    }
-  } else if (statedGross != null && statedGross > 0) {
-    gross = round2(statedGross);
-    let allocated = 0;
-    for (const c of COMPONENTS) {
-      comps[c.key] = round2((gross * (rates.split[c.key] || 0)) / 100);
-      allocated += comps[c.key];
-    }
-    comps.basic = round2(comps.basic + (gross - allocated)); // rounding drift goes to basic
-    if (Object.values(rates.split).reduce((a, b) => a + b, 0) !== 100) warnings.push('The component split rates do not add up to 100%.');
-  } else {
-    errors.push('No salary figures: fill Gross Salary (or Annual Gross), or the pay components.');
-    return { errors, warnings, values: null, payslipData: null };
+  // Payable gross: the Payable Gross column; else the sum of components; else Gross Salary.
+  const payableGross = row.payableGross != null ? row.payableGross : componentSum > 0 ? componentSum : z(monthlyGross);
+  const grossSalary = monthlyGross != null ? monthlyGross : componentSum > 0 ? componentSum : payableGross;
+
+  const eePension = z(row.eePension);
+  const paye = z(row.paye);
+  const leaveDed = z(row.leaveDeduction);
+  const thirteenthDed = z(row.thirteenthDeduction);
+  const otherDed = z(row.otherDeductions);
+  const partsSum = round2(eePension + paye + leaveDed + thirteenthDed + otherDed);
+  const totalDeduction = row.totalDeduction != null ? row.totalDeduction : partsSum;
+  const net = z(row.netSalary);
+
+  const negatives = [payableGross, eePension, paye, leaveDed, thirteenthDed, otherDed, net, totalDeduction, ...Object.values(comps)].some((v) => v < 0);
+  if (negatives) errors.push('Negative figures found — check the sign of each amount.');
+  if (errors.length) return { errors, warnings, flags, values: null, payslipData: null };
+
+  // ---- sanity checks (warnings only; nothing is changed)
+  if (net === 0) warnings.push('Net Salary is 0, so nothing will be paid to this employee.');
+  if (row.totalDeduction != null && partsSum > 0 && Math.abs(row.totalDeduction - partsSum) > TOL) {
+    warnings.push(`Total deduction (${row.totalDeduction.toLocaleString()}) differs from the deductions listed (${partsSum.toLocaleString()}).`);
+    flags.arithmetic = true;
+  }
+  if (Math.abs(payableGross - totalDeduction - net) > TOL) {
+    warnings.push(`Net Salary (${net.toLocaleString()}) is not Payable Gross − Total deduction (${round2(payableGross - totalDeduction).toLocaleString()}).`);
+    flags.arithmetic = true;
+  }
+  if (attendance.hasRecords && row.daysWorked != null && Math.abs(row.daysWorked - attendance.daysWorked) >= 0.5) {
+    warnings.push(`Sheet says ${row.daysWorked} day(s) worked, attendance records show ${attendance.daysWorked}.`);
+    flags.attendance = true;
   }
 
-  // ---- attendance factor
-  const daysInMonth = row.daysInMonth ?? defaults.daysInMonth ?? null;
-  let daysWorked = row.daysWorked ?? defaults.daysWorked ?? daysInMonth;
-  let factor = 1;
-  if (daysInMonth && daysInMonth > 0) {
-    if (daysWorked > daysInMonth) {
-      warnings.push(`Days worked (${daysWorked}) is more than days in month (${daysInMonth}) — capped at full pay.`);
+  // ---- ID checks ("no ID should slip through")
+  if (employee) {
+    if (paye > 0) {
+      const p = payeProblem(employee.payeNumber);
+      if (p) { warnings.push(p === 'MISSING' ? 'PAYE is being paid but this employee has no PAYE number on record.' : `PAYE number on record: ${p === 'TRUNCATED' ? 'looks cut short by Excel' : 'unusual format'}.`); flags.payeId = p; }
     }
-    factor = Math.min(1, Math.max(0, n0(daysWorked) / daysInMonth));
-  } else {
-    daysWorked = null;
-  }
-
-  const p = {};
-  COMPONENTS.forEach((c) => { p[c.key] = round2(comps[c.key] * factor); });
-  const payableGross = round2(Object.values(p).reduce((a, b) => a + b, 0));
-  const bht = round2(p.basic + p.housing + p.transport);
-
-  // ---- deductions
-  const eePension = row.eePension != null ? row.eePension : round2((bht * rates.eePensionPct) / 100);
-  let paye = row.paye;
-  let payeNote = null;
-  if (paye == null) {
-    const calc = await computePayslip({
-      salaryStructure: {
-        basicSalary: p.basic,
-        allowances: COMPONENTS.filter((c) => c.key !== 'basic').map((c) => ({ name: c.label, amount: p[c.key] })),
-        deductions: [],
-        payeEnabled: true,
-        pensionEnabled: false,
-        nhfEnabled: false,
-      },
-      clientId,
-      asOfDate,
-      overrides: { pensionEmployee: eePension },
-    });
-    paye = calc.paye;
-    if (!calc.breakdown.statutorySettingsUsed.paye) {
-      payeNote = 'No PAYE setting is configured for this client (or company-wide), so PAYE was 0. Fill the PAYE column or add a PAYE setting.';
+    if (eePension > 0 || z(row.employerPension) > 0) {
+      const p = rsaProblem(employee.pensionRSA);
+      if (p) { warnings.push(p === 'MISSING' ? 'Pension is being paid but this employee has no RSA PIN on record.' : 'RSA PIN on record is not in the PEN + 12 digits format.'); flags.rsaId = p; }
     }
   }
-  if (payeNote) warnings.push(payeNote);
-
-  const leaveDed = n0(row.leaveDeduction);
-  const thirteenthDed = n0(row.thirteenthDeduction);
-  const otherDed = n0(row.otherDeductions);
-  if ([eePension, paye, leaveDed, thirteenthDed, otherDed].some((v) => v < 0)) errors.push('Deductions cannot be negative.');
-  const totalDeduction = round2(eePension + paye + leaveDed + thirteenthDed + otherDed);
-  const netSalary = round2(payableGross - totalDeduction);
-  if (netSalary < 0) errors.push('Deductions are more than the payable gross, so net pay would be negative.');
-
-  // ---- employer side / invoice to client
-  const erPension = round2((bht * rates.erPensionPct) / 100);
-  const itf = round2((payableGross * rates.itfPct) / 100);
-  const nsitf = round2((payableGross * rates.nsitfPct) / 100);
-  const groupLife = row.groupLife != null ? row.groupLife : round2((payableGross * rates.groupLifePct) / 100);
-  const totalAdditions = round2(erPension + itf + nsitf + groupLife);
-  const totalEmolument = round2(payableGross + totalAdditions);
-  const managementFees = round2((totalEmolument * rates.mgmtFeePct) / 100);
-  const vat = round2((managementFees * rates.vatPct) / 100);
-  const payableToProvider = round2(totalEmolument + managementFees + vat);
 
   const values = {
-    annualGross: round2(gross * 12),
-    grossSalary: gross,
+    annualGross: row.annualGross != null ? row.annualGross : round2(grossSalary * 12),
+    grossSalary,
     payableGross,
-    ...comps, // full-month component amounts
-    payableComponents: p,
+    ...comps,
     eePension,
     paye,
     leaveDeduction: leaveDed,
     thirteenthDeduction: thirteenthDed,
     otherDeductions: otherDed,
     totalDeduction,
-    netSalary,
-    daysInMonth: daysInMonth ?? null,
-    daysWorked: daysWorked ?? null,
-    dailyGrossRate: daysInMonth ? round2(gross / daysInMonth) : null,
-    employerPension: erPension,
-    itf,
-    nsitf,
-    groupLife,
-    totalAdditions,
-    totalEmolument,
-    managementFees,
-    vat,
-    payableToProvider,
+    netSalary: net,
+    daysInMonth: row.daysInMonth ?? null,
+    daysWorked: row.daysWorked ?? null,
+    dailyGrossRate: row.dailyGrossRate ?? null,
+    employerPension: z(row.employerPension),
+    itf: z(row.itf),
+    nsitf: z(row.nsitf),
+    groupLife: z(row.groupLife),
+    totalAdditions: z(row.totalAdditions),
+    totalEmolument: z(row.totalEmolument),
+    managementFees: z(row.managementFees),
+    vat: z(row.vat),
+    payableToProvider: z(row.payableToProvider),
   };
 
-  const allowances = COMPONENTS.filter((c) => c.key !== 'basic' && p[c.key] > 0).map((c) => ({ name: c.label, amount: p[c.key] }));
+  const allowances = COMPONENTS.filter((c) => c.key !== 'basic' && comps[c.key] > 0).map((c) => ({ name: c.label, amount: comps[c.key] }));
   const deductions = [
     ...(leaveDed ? [{ name: 'Leave', amount: leaveDed }] : []),
     ...(thirteenthDed ? [{ name: '13th Month', amount: thirteenthDed }] : []),
     ...(otherDed ? [{ name: 'Other Deductions', amount: otherDed }] : []),
   ];
+  const factor = values.daysInMonth > 0 && values.daysWorked != null ? Math.min(1, values.daysWorked / values.daysInMonth) : null;
 
   const payslipData = {
-    basicSalary: p.basic,
-    grossAllowances: round2(payableGross - p.basic),
+    basicSalary: comps.basic,
+    grossAllowances: round2(Math.max(0, payableGross - comps.basic)),
     overtimePay: 0,
     paye,
     pensionEmployee: eePension,
     nhf: 0,
     totalDeductions: totalDeduction,
-    netPay: netSalary,
-    totalPayable: netSalary,
-    daysPresent: daysWorked ?? null,
-    requiredDays: daysInMonth ? Math.round(daysInMonth) : null,
-    prorationFactor: daysInMonth ? Math.round(factor * 10000) / 10000 : null,
+    netPay: net,
+    totalPayable: net,
+    daysPresent: values.daysWorked,
+    requiredDays: values.daysInMonth ? Math.round(values.daysInMonth) : null,
+    prorationFactor: factor == null ? null : Math.round(factor * 10000) / 10000,
     breakdown: {
       source: 'SHEET',
       allowances,
       deductions,
       grossPay: payableGross,
       statutoryApplied: { paye: paye > 0, pension: eePension > 0, nhf: false },
-      statutorySettingsUsed: { paye: row.paye != null ? 'Uploaded sheet' : null, pension: row.eePension != null ? 'Uploaded sheet' : `${rates.eePensionPct}% of BHT`, nhf: null },
+      statutorySettingsUsed: { paye: 'Uploaded sheet', pension: 'Uploaded sheet', nhf: null },
       sheet: values,
     },
   };
 
-  return { errors, warnings, values, payslipData };
+  return { errors, warnings, flags, values, payslipData };
 }
+
+/** Employer-side / invoice figures of a payslip: from an uploaded sheet, or from the client's settings (HRIS mode). */
+export const employerValues = (p) => p.breakdown?.sheet || p.breakdown?.employer || null;
 
 /** Column layout of the full payroll sheet export (mirrors the sheet the business already uses). */
 export const FULL_SHEET_COLUMNS = [
@@ -324,7 +253,7 @@ export const FULL_SHEET_COLUMNS = [
   ['Amount payable to service provider', (v) => v.payableToProvider],
 ];
 
-/** Builds the `sheet` values for a payslip that did NOT come from an upload (best-effort from stored fields). */
+/** Values for the export when a payslip was calculated in the HRIS (not uploaded). */
 export function valuesFromPayslip(p) {
   const comps = Object.fromEntries(COMPONENTS.map((c) => [c.key, 0]));
   comps.basic = p.basicSalary;
@@ -334,6 +263,7 @@ export function valuesFromPayslip(p) {
   });
   const payableGross = round2(p.basicSalary + p.grossAllowances);
   const other = (p.breakdown?.deductions || []).reduce((n, d) => n + d.amount, 0);
+  const er = p.breakdown?.employer || {};
   return {
     annualGross: round2(payableGross * 12),
     grossSalary: payableGross,
@@ -349,7 +279,14 @@ export function valuesFromPayslip(p) {
     daysInMonth: p.requiredDays ?? null,
     daysWorked: p.daysPresent ?? null,
     dailyGrossRate: null,
-    employerPension: null, itf: null, nsitf: null, groupLife: null, totalAdditions: null,
-    totalEmolument: null, managementFees: null, vat: null, payableToProvider: null,
+    employerPension: er.employerPension ?? null,
+    itf: er.itf ?? null,
+    nsitf: er.nsitf ?? null,
+    groupLife: er.groupLife ?? null,
+    totalAdditions: er.totalAdditions ?? null,
+    totalEmolument: er.totalEmolument ?? null,
+    managementFees: er.managementFees ?? null,
+    vat: er.vat ?? null,
+    payableToProvider: er.payableToProvider ?? null,
   };
 }

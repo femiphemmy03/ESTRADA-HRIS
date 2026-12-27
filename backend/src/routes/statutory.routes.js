@@ -6,6 +6,8 @@ import { getScope, inScope } from '../utils/clientScope.js';
 import { httpError } from '../utils/httpError.js';
 import { logPayroll } from '../utils/activityLog.js';
 import { readTable, buildTable, sendTable, norm, toNumber } from '../utils/tabular.js';
+import { payeProblem, rsaProblem, isValidPaye, isValidRsa, normalisePaye, normaliseRsa, problemFor, normaliseFor, PROBLEM_TEXT } from '../utils/statutoryIds.js';
+import { employerValues } from '../utils/payrollSheet.js';
 
 /**
  * PAYE & PENSION — history, month-on-month reporting, uploaded remittance schedules and exports.
@@ -21,10 +23,7 @@ router.use(requireAuth, requireRole('SUPER_ADMIN', 'HR_ADMIN', 'HR_MANAGER', 'PA
 const COUNTED = ['REVIEW', 'PENDING_HR_MANAGER', 'PENDING_SUPER_ADMIN', 'APPROVED', 'PAID'];
 const round2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
 
-// Heuristic format checks (shown as "valid" / "missing or invalid" — they do not call any tax/pension authority).
-export const isValidPaye = (s) => !!s && /^[A-Z0-9][A-Z0-9\-/]{4,24}$/i.test(String(s).trim());
-export const isValidRsa = (s) => !!s && /^PEN\d{12}$/i.test(String(s).replace(/\s/g, ''));
-const validFor = (type, s) => (type === 'PAYE' ? isValidPaye(s) : isValidRsa(s));
+const validFor = (type, value) => problemFor(type, value) === null;
 
 /** null = every client (Super Admin, no filter); otherwise the list of client ids the caller may use. */
 async function resolveClients(req, clientId) {
@@ -41,7 +40,7 @@ async function assertClient(req, clientId) {
   if (!inScope(scope, clientId)) throw httpError(403, 'You are not assigned to this client.');
 }
 
-const employerPension = (p) => Number(p.breakdown?.sheet?.employerPension) || 0;
+const employerPension = (p) => Number(employerValues(p)?.employerPension) || 0;
 
 // ---------------------------------------------------------------- overview / history
 router.get('/overview', async (req, res, next) => {
@@ -223,15 +222,29 @@ const FIELD_SYNONYMS = {
   name: ['name', 'employeename', 'fullname', 'staffname', 'employee', 'nameofemployee'],
   first: ['firstname'],
   last: ['lastname', 'surname'],
-  paye: ['payenumber', 'payeno', 'payeid', 'taxid', 'tin', 'taxidentificationnumber', 'taxpayerid', 'taxnumber', 'payeref', 'tinno', 'taxidno'],
+  paye: ['payenumber', 'payeno', 'payeid', 'taxid', 'tin', 'taxidentificationnumber', 'taxpayerid', 'taxpayernumber', 'taxpayerno', 'taxnumber', 'payeref', 'tinno', 'taxidno'],
   rsa: ['rsapin', 'rsa', 'pin', 'pensionpin', 'rsapinnumber', 'rsano', 'pensionnumber'],
-  eeContribution: ['employeecontribution', 'employeepension', 'eepension', 'eecontribution'],
-  erContribution: ['employercontribution', 'employerpension', 'erpension', 'ercontribution'],
+  grossIncome: ['grossincome', 'grosspay', 'grosssalary'],
+  months: ['noofmonths'],
+  // PenCom monthly remittance template
+  employerCode: ['employercode'],
+  monthName: ['forthemonthof', 'month'],
+  yearOfContribution: ['yearofcontribution'],
+  normalEE: ['normalcontributionforemployee', 'employeecontribution', 'employeepension', 'eepension', 'eecontribution'],
+  normalER: ['normalcontributionforemployer', 'employercontribution', 'employerpension', 'erpension', 'ercontribution'],
+  volEE: ['voluntarycontributionbyemployee'],
+  volER: ['voluntarycontributionbyemployer'],
+  otherContribution: ['othercontribution'],
+  pensionTotal: ['totalamtnaira', 'totalamt', 'totalamount', 'totalcontribution', 'totalpension', 'totalremittance'],
+  contributionType: ['contributiontypecode', 'contributiontype'],
+  pfaCode: ['pfacode', 'pfa'],
 };
 const AMOUNT_SYNONYMS = {
-  PAYE: ['payeamount', 'paye', 'taxamount', 'taxdeducted', 'taxpayable', 'monthlytax', 'incometax', 'amount', 'tax'],
-  PENSION: ['totalcontribution', 'totalpension', 'totalremittance', 'pensionamount', 'pensioncontribution', 'amount', 'total', 'pension'],
+  PAYE: ['taxpayable', 'payeamount', 'paye', 'taxamount', 'taxdeducted', 'monthlytax', 'incometax', 'amount', 'tax'],
+  PENSION: [], // pension amounts come from the PenCom columns (total, or the sum of the contribution columns)
 };
+const MONTH_NAMES = ['january', 'february', 'march', 'april', 'may', 'june', 'july', 'august', 'september', 'october', 'november', 'december'];
+const cap = (w) => w.replace(/^./, (c) => c.toUpperCase());
 
 function mapScheduleHeaders(row, type) {
   const map = {};
@@ -251,23 +264,21 @@ function mapScheduleHeaders(row, type) {
 
 const tokens = (s) => String(s || '').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
 
-function buildMatcher(employees) {
+function buildMatcher(employees, type) {
+  const idOf = (e) => (type === 'PAYE' ? e.payeNumber : e.pensionRSA);
   const byCode = new Map(employees.map((e) => [norm(e.employeeCode), e]));
-  const byPaye = new Map(employees.filter((e) => e.payeNumber).map((e) => [norm(e.payeNumber), e]));
-  const byRsa = new Map(employees.filter((e) => e.pensionRSA).map((e) => [norm(e.pensionRSA), e]));
+  const byId = new Map(employees.filter((e) => idOf(e)).map((e) => [normaliseFor(type, idOf(e)), e]));
   const withTokens = employees.map((e) => ({ e, t: new Set(tokens(`${e.firstName} ${e.lastName}`)) }));
-  return ({ code, idInFile, name, type }) => {
+  return ({ code, idInFile, name }) => {
     if (code && byCode.has(norm(code))) return { emp: byCode.get(norm(code)), by: 'Employee code' };
-    if (idInFile) {
-      const hit = (type === 'PAYE' ? byPaye : byRsa).get(norm(idInFile));
-      if (hit) return { emp: hit, by: type === 'PAYE' ? 'PAYE number' : 'RSA PIN' };
-    }
+    if (idInFile && byId.has(normaliseFor(type, idInFile))) return { emp: byId.get(normaliseFor(type, idInFile)), by: type === 'PAYE' ? 'PAYE number' : 'RSA PIN' };
     const st = tokens(name);
     if (st.length >= 2) {
       const sset = new Set(st);
       const exact = withTokens.filter((x) => x.t.size === sset.size && [...x.t].every((tk) => sset.has(tk)));
       if (exact.length === 1) return { emp: exact[0].e, by: 'Name' };
       if (exact.length > 1) return { ambiguous: true };
+      // partial: the schedule has fewer/more names than the record (e.g. a middle name on one side)
       const loose = withTokens.filter((x) => st.every((tk) => x.t.has(tk)) || [...x.t].every((tk) => sset.has(tk)));
       if (loose.length === 1) return { emp: loose[0].e, by: 'Name (partial)' };
       if (loose.length > 1) return { ambiguous: true };
@@ -287,65 +298,113 @@ async function expectedForMonth(clientId, month, year) {
 async function analyseSchedule({ type, clientId, month, year, fileName, contentBase64 }) {
   const sheets = await readTable(contentBase64, fileName);
   const sheet = sheets[0];
+
+  // find the header row: needs a name/code column plus an amount (PAYE: tax payable; pension: total or contributions)
   let headerIdx = -1;
   let map = {};
   for (let i = 0; i < Math.min(sheet.rows.length, 20); i += 1) {
     const m = mapScheduleHeaders(sheet.rows[i], type);
-    const hasId = m.code !== undefined || m.name !== undefined || m.first !== undefined;
-    if (hasId && m.amount !== undefined) { headerIdx = i; map = m; break; }
-    if (hasId && type === 'PENSION' && m.eeContribution !== undefined && m.erContribution !== undefined) { headerIdx = i; map = m; break; }
+    const hasWho = m.code !== undefined || m.name !== undefined || m.first !== undefined || m.rsa !== undefined;
+    const hasAmount = type === 'PAYE' ? m.amount !== undefined : m.pensionTotal !== undefined || m.normalEE !== undefined;
+    if (hasWho && hasAmount) { headerIdx = i; map = m; break; }
   }
-  if (headerIdx < 0) throw httpError(400, 'Could not recognise this schedule. It needs a name or employee-code column and an amount column.');
+  if (headerIdx < 0) {
+    throw httpError(400, type === 'PAYE'
+      ? 'Could not recognise this PAYE schedule. It needs a name column and a "tax_payable" (or PAYE / tax amount) column.'
+      : 'Could not recognise this pension schedule. It needs the PenCom columns: Name of Employee / RSA PIN and TOTAL AMT. (or the contribution columns).');
+  }
 
-  const employees = await prisma.employee.findMany({
-    where: { clientId },
-    select: { id: true, employeeCode: true, firstName: true, lastName: true, payeNumber: true, pensionRSA: true },
-  });
-  const match = buildMatcher(employees);
+  const [employees, config] = await Promise.all([
+    prisma.employee.findMany({ where: { clientId }, select: { id: true, employeeCode: true, firstName: true, lastName: true, payeNumber: true, pensionRSA: true } }),
+    prisma.clientPayrollConfig.findUnique({ where: { clientId }, select: { employerCode: true } }),
+  ]);
+  const match = buildMatcher(employees, type);
   const expected = await expectedForMonth(clientId, month, year);
 
   const lines = [];
+  const detected = { month: null, year: null, employerCode: null };
+  const idCounts = new Map();
   for (let i = headerIdx + 1; i < sheet.rows.length; i += 1) {
     const r = sheet.rows[i];
     if (!r || r.every((c) => c === '' || c == null)) continue;
     const cell = (k) => (map[k] === undefined ? '' : String(r[map[k]] ?? '').trim());
+    const num = (k) => (map[k] === undefined ? null : toNumber(r[map[k]]));
     const name = cell('name') || [cell('first'), cell('last')].filter(Boolean).join(' ');
     const code = cell('code');
     if (/^total/i.test(name) || /^total/i.test(code)) continue;
-    let amount = map.amount !== undefined ? toNumber(r[map.amount]) : null;
-    if (amount == null && map.eeContribution !== undefined) {
-      amount = (toNumber(r[map.eeContribution]) || 0) + (map.erContribution !== undefined ? toNumber(r[map.erContribution]) || 0 : 0);
-    }
-    if (!name && !code && !amount) continue;
-    const idInFile = type === 'PAYE' ? cell('paye') : cell('rsa');
 
-    const hit = match({ code, idInFile, name, type });
-    const line = { rowNumber: i + 1, name: name || code || '(blank)', code, idInFile, amount: round2(amount || 0) };
+    let amount;
+    let meta = {};
+    if (type === 'PAYE') {
+      amount = num('amount');
+      meta = { grossIncome: num('grossIncome'), months: num('months') };
+    } else {
+      const parts = ['normalEE', 'normalER', 'volEE', 'volER', 'otherContribution'].map((k) => num(k));
+      const summed = parts.reduce((n, v) => n + (v || 0), 0);
+      const stated = num('pensionTotal');
+      amount = stated != null ? stated : summed;
+      meta = { normalEE: parts[0], normalER: parts[1], volEE: parts[2], volER: parts[3], other: parts[4], pfaCode: cell('pfaCode') || null, contributionType: cell('contributionType') || null };
+      if (stated != null && summed > 0 && Math.abs(stated - summed) > 1) meta.totalDiffers = true;
+      if (!detected.month && cell('monthName')) detected.month = MONTH_NAMES.indexOf(cell('monthName').toLowerCase()) + 1 || toNumber(cell('monthName'));
+      if (!detected.year && cell('yearOfContribution')) detected.year = toNumber(cell('yearOfContribution'));
+      if (!detected.employerCode && cell('employerCode')) detected.employerCode = cell('employerCode');
+    }
+    if (!name && !code && !amount && !cell(type === 'PAYE' ? 'paye' : 'rsa')) continue;
+
+    const idInFile = type === 'PAYE' ? cell('paye') : cell('rsa');
+    const fileIdNorm = idInFile ? normaliseFor(type, idInFile) : '';
+    if (fileIdNorm) idCounts.set(fileIdNorm, (idCounts.get(fileIdNorm) || 0) + 1);
+
+    const hit = match({ code, idInFile, name });
+    const line = { rowNumber: i + 1, name: name || code || '(blank)', code, idInFile: fileIdNorm || '', amount: round2(amount || 0), meta };
+    if (amount == null) line.note = 'No amount in the file for this row.';
+
     if (!hit || hit.ambiguous) {
       Object.assign(line, { status: 'UNMATCHED', hasValidId: false, note: hit?.ambiguous ? 'More than one employee has this name — add the employee code.' : 'No employee found under this client.' });
     } else {
       const emp = hit.emp;
       const recordId = type === 'PAYE' ? emp.payeNumber : emp.pensionRSA;
+      const recordProblem = problemFor(type, recordId);
+      const fileProblem = fileIdNorm ? problemFor(type, fileIdNorm) : 'MISSING';
       Object.assign(line, { employeeId: emp.id, employeeCode: emp.employeeCode, employeeName: `${emp.firstName} ${emp.lastName}`, matchedBy: hit.by });
-      if (!recordId) {
-        Object.assign(line, { status: 'MATCHED_NO_ID', hasValidId: false, note: `Employee record has no ${type === 'PAYE' ? 'PAYE number' : 'RSA PIN'}${idInFile ? ` (the file has ${idInFile})` : ''}.` });
-      } else if (idInFile && norm(idInFile) !== norm(recordId)) {
-        Object.assign(line, { status: 'ID_MISMATCH', hasValidId: false, note: `File has ${idInFile} but the employee record has ${recordId}.` });
-      } else if (!validFor(type, recordId)) {
-        Object.assign(line, { status: 'ID_INVALID', hasValidId: false, note: `${recordId} doesn't look like a valid ${type === 'PAYE' ? 'PAYE number' : 'RSA PIN (PEN + 12 digits)'}.` });
+
+      if (fileIdNorm && fileProblem === 'TRUNCATED') {
+        Object.assign(line, { status: 'ID_INVALID', hasValidId: false, note: `The number in the file (${idInFile}) ${PROBLEM_TEXT[type].TRUNCATED}.` });
+      } else if (recordProblem === null) {
+        if (fileIdNorm && fileIdNorm !== normaliseFor(type, recordId)) {
+          Object.assign(line, { status: 'ID_MISMATCH', hasValidId: false, note: `File has ${fileIdNorm} but the employee record has ${normaliseFor(type, recordId)}.` });
+        } else {
+          Object.assign(line, { status: 'MATCHED_OK', hasValidId: true, note: null });
+        }
+      } else if (recordProblem === 'MISSING') {
+        const usable = fileIdNorm && fileProblem === null;
+        Object.assign(line, {
+          status: 'MATCHED_NO_ID', hasValidId: false,
+          note: usable ? `The employee record has no ${type === 'PAYE' ? 'PAYE number' : 'RSA PIN'}; the file has ${fileIdNorm} (it can be saved to the record).` : `No ${type === 'PAYE' ? 'PAYE number' : 'RSA PIN'} on the employee record or in the file.`,
+        });
+        if (usable) line.meta = { ...meta, suggestedId: fileIdNorm };
       } else {
-        Object.assign(line, { status: 'MATCHED_OK', hasValidId: true, note: null });
+        Object.assign(line, { status: 'ID_INVALID', hasValidId: false, note: `The number on the employee record ${PROBLEM_TEXT[type][recordProblem]}.` });
       }
+
       const exp = expected.get(emp.id);
       if (exp) {
         const want = type === 'PAYE' ? exp.paye : exp.pension;
         line.expected = round2(want);
-        if (Math.abs(want - line.amount) > 1) line.note = [line.note, `Schedule ${line.amount.toLocaleString()} vs payroll ${round2(want).toLocaleString()}.`].filter(Boolean).join(' ');
         line.amountMismatch = Math.abs(want - line.amount) > 1;
+        if (line.amountMismatch) line.note = [line.note, `Schedule ${line.amount.toLocaleString()} vs payroll ${round2(want).toLocaleString()}.`].filter(Boolean).join(' ');
       }
     }
     lines.push(line);
   }
+  // the same ID on two different rows
+  lines.forEach((l) => {
+    if (l.idInFile && idCounts.get(l.idInFile) > 1) {
+      l.duplicateId = true;
+      l.note = [l.note, 'The same number appears on more than one row.'].filter(Boolean).join(' ');
+      if (l.meta?.suggestedId) delete l.meta.suggestedId; // never save an ID that is shared
+    }
+  });
 
   const matchedIds = new Set(lines.filter((l) => l.employeeId).map((l) => l.employeeId));
   const empById = new Map(employees.map((e) => [e.id, e]));
@@ -356,16 +415,34 @@ async function analyseSchedule({ type, clientId, month, year, fileName, contentB
       return { employeeCode: e?.employeeCode, name: e ? `${e.firstName} ${e.lastName}` : '', expected: round2(type === 'PAYE' ? v.paye : v.pension), hasValidId: validFor(type, type === 'PAYE' ? e?.payeNumber : e?.pensionRSA) };
     });
 
-  const count = (s) => lines.filter((l) => l.status === s).length;
+  const count = (st) => lines.filter((l) => l.status === st).length;
   const amountOf = (pred) => round2(lines.filter(pred).reduce((n, l) => n + l.amount, 0));
+  const noValid = (l) => ['MATCHED_NO_ID', 'ID_MISMATCH', 'ID_INVALID'].includes(l.status);
+
+  const warnings = [];
+  if (type === 'PENSION') {
+    if (detected.month && detected.year && (detected.month !== month || detected.year !== year)) {
+      warnings.push(`This file is for ${cap(MONTH_NAMES[detected.month - 1])} ${detected.year}, but you selected ${cap(MONTH_NAMES[month - 1])} ${year}.`);
+    }
+    if (detected.employerCode && config?.employerCode && norm(detected.employerCode) !== norm(config.employerCode)) {
+      warnings.push(`The employer code in the file (${detected.employerCode}) differs from the one saved for this client (${config.employerCode}).`);
+    }
+  }
+  const periodMismatch = type === 'PENSION' && !!detected.month && !!detected.year && (detected.month !== month || detected.year !== year);
+
   return {
     lines,
     notRemitted,
+    detected,
+    warnings,
+    periodMismatch,
     summary: {
       rows: lines.length,
       total: amountOf(() => true),
       withValidId: { count: count('MATCHED_OK'), amount: amountOf((l) => l.status === 'MATCHED_OK') },
-      withoutValidId: { count: lines.filter((l) => ['MATCHED_NO_ID', 'ID_MISMATCH', 'ID_INVALID'].includes(l.status)).length, amount: amountOf((l) => ['MATCHED_NO_ID', 'ID_MISMATCH', 'ID_INVALID'].includes(l.status)) },
+      withoutValidId: { count: lines.filter(noValid).length, amount: amountOf(noValid) },
+      noIdAnywhere: lines.filter((l) => l.status === 'MATCHED_NO_ID' && !l.meta?.suggestedId).length,
+      idsCanBeSaved: lines.filter((l) => l.meta?.suggestedId).length,
       unmatched: { count: count('UNMATCHED'), amount: amountOf((l) => l.status === 'UNMATCHED') },
       amountMismatches: lines.filter((l) => l.amountMismatch).length,
       expectedTotal: round2([...expected.values()].reduce((n, v) => n + (type === 'PAYE' ? v.paye : v.pension), 0)),
@@ -383,6 +460,7 @@ const remittanceSchema = z.object({
   fileName: z.string().default('schedule.xlsx'),
   contentBase64: z.string().min(10),
   mode: z.enum(['preview', 'commit']).default('preview'),
+  applyIds: z.boolean().optional(), // save numbers found in the file onto employee records that have none
 });
 
 router.post('/remittances', async (req, res, next) => {
@@ -393,6 +471,8 @@ router.post('/remittances', async (req, res, next) => {
 
     if (body.mode === 'commit') {
       if (result.lines.length === 0) throw httpError(400, 'No rows found in this schedule.');
+      if (result.periodMismatch) throw httpError(400, result.warnings[0] + ' Select the matching month and year, then save again.');
+
       const rem = await prisma.statutoryRemittance.create({
         data: {
           type: body.type, clientId: body.clientId, month: body.month, year: body.year, fileName: body.fileName, uploadedById: req.user.id,
@@ -400,17 +480,25 @@ router.post('/remittances', async (req, res, next) => {
           lines: {
             create: result.lines.map((l) => ({
               employeeId: l.employeeId || null, employeeCode: l.employeeCode || l.code || null, name: l.name, idInFile: l.idInFile || null,
-              amount: l.amount, status: l.status, hasValidId: l.hasValidId, note: l.note || null,
+              amount: l.amount, status: l.status, hasValidId: l.hasValidId, note: l.note || null, meta: l.meta && Object.keys(l.meta).length ? l.meta : undefined,
             })),
           },
         },
       });
+
+      let saved = 0;
+      if (body.applyIds) {
+        for (const l of result.lines.filter((x) => x.meta?.suggestedId && x.employeeId)) {
+          await prisma.employee.update({ where: { id: l.employeeId }, data: body.type === 'PAYE' ? { payeNumber: l.meta.suggestedId } : { pensionRSA: l.meta.suggestedId } });
+          saved += 1;
+        }
+      }
       await logPayroll(req, {
         action: `PAYROLL_${body.type}_SCHEDULE_UPLOADED`, clientId: body.clientId,
-        description: `${body.type} schedule "${body.fileName}" uploaded for ${body.month}/${body.year}: ${result.lines.length} line(s), total ${result.summary.total.toLocaleString()}`,
-        metadata: { remittanceId: rem.id, summary: result.summary },
+        description: `${body.type} schedule "${body.fileName}" uploaded for ${body.month}/${body.year}: ${result.lines.length} line(s), total ${result.summary.total.toLocaleString()}${saved ? `; ${saved} ${body.type === 'PAYE' ? 'PAYE number(s)' : 'RSA PIN(s)'} saved to employee records` : ''}`,
+        metadata: { remittanceId: rem.id, summary: result.summary, idsSaved: saved },
       });
-      return res.status(201).json({ committed: true, remittanceId: rem.id, ...result });
+      return res.status(201).json({ committed: true, remittanceId: rem.id, idsSaved: saved, ...result });
     }
     res.json({ committed: false, ...result });
   } catch (err) { next(err); }
@@ -449,6 +537,82 @@ router.delete('/remittances/:id', async (req, res, next) => {
     await prisma.statutoryRemittance.delete({ where: { id: rem.id } });
     await logPayroll(req, { action: `PAYROLL_${rem.type}_SCHEDULE_DELETED`, clientId: rem.clientId, description: `${rem.type} schedule "${rem.fileName}" (${rem.month}/${rem.year}) deleted`, metadata: { totalAmount: rem.totalAmount } });
     res.status(204).send();
+  } catch (err) { next(err); }
+});
+
+// ---------------------------------------------------------------- pre-filled schedules in the exact formats used for remittance
+const PAYE_SCHEDULE_HEADERS = ['name', 'tax_payer_number', 'nationality', 'designation', 'no_of_months', '1-Basic Salary', '2-Housing', '3-Transport', '4-Furniture', '5-Education', '6-Lunch', '7-Passage', '8-Leave', '9-Bonus', '10-13th Month', '11-Utility', '12-Other Allowances', '13-NHF', '14-NHIS', '15-National Pension Scheme', '16-Life Assurance', 'gross_income', 'tax_payable'];
+const PENCOM_HEADERS = ['Employer Code', 'For The Month Of', 'Year Of Contribution', 'Staff ID', 'RSA PIN', 'Name of Employee', 'Normal contribution for employee', 'Normal contribution for employer', 'Voluntary contribution by employee', 'Voluntary contribution by employer', 'Other Contribution', 'TOTAL AMT.(Naira)', 'Contribution Type/Code', 'PFA Code'];
+const CONTRIBUTION_TYPES = [
+  ['Contribution Type/Code', 'Description', 'Remark'],
+  ['MAN', 'Mandatory', 'This is the contribution mandated by law monthly i.e. EE & ER contribution'],
+  ['ADD', 'Additional Contribution', 'This will be used for any additional contribution for any month that has been previously paid'],
+  ['PEN', 'Penalty', 'This is the penalty levied to employers for late remittances'],
+  ['ARR', 'Arrears', 'This is the contributions previously missed by employers'],
+  ['ACR', 'Accrued Rights', 'This is the payments made by Federal goverment for retiring employees in Public sector'],
+  ['BON', 'State Bonds (Accrued Rights)', 'This is the payments made by State government for retiring employees'],
+  ['UPF', 'Pension from Upfront (Housing etc)', 'This is a payment made by some self funding public sectors within the year'],
+  ['OFF', 'Off-Cycle', 'This is a payment made by some self funding public sectors within the year'],
+  ['13T', 'Pension from 13th Month', 'This is a payment made by employers who pay 13th month salary '],
+  ['14T', 'Pensions from 14th Month', 'This is a payment made by employers who pay 14th month salary '],
+  ['OTH', 'Others', 'This is an other kind of payment outside what has been stated here, this should be described properly by the employer'],
+  ['INC', 'Pension Increases', 'Any kind of pension increases paid to Retirees'],
+  ['HOU', 'Housing Allowance or Rent', 'Used by some employers who makes pension contributions from Housing or Rent Allowances'],
+  ['PRE', 'Pre-CPS Contributions such as NSITF', 'This is a pre CPS contribution such as the NSITF scheme'],
+  ['SHO', 'Shortfalls', 'Any shortfall payments based on rate increments'],
+];
+
+router.get('/export-schedule', async (req, res, next) => {
+  try {
+    const type = req.query.type === 'PENSION' ? 'PENSION' : 'PAYE';
+    const clientId = String(req.query.clientId || '');
+    const month = Number(req.query.month);
+    const year = Number(req.query.year);
+    if (!clientId || !month || !year) throw httpError(400, 'Choose a client, month and year.');
+    await assertClient(req, clientId);
+    const format = req.query.format === 'xlsx' ? 'xlsx' : req.query.format === 'csv' ? 'csv' : type === 'PAYE' ? 'csv' : 'xlsx';
+
+    const [slips, config, client] = await Promise.all([
+      prisma.payslip.findMany({
+        where: { payrollRun: { clientId, month, year, status: { in: COUNTED } } },
+        include: { employee: { select: { employeeCode: true, firstName: true, lastName: true, payeNumber: true, pensionRSA: true, pensionAdmin: true, position: { select: { title: true } } } } },
+      }),
+      prisma.clientPayrollConfig.findUnique({ where: { clientId }, select: { employerCode: true } }),
+      prisma.client.findUnique({ where: { id: clientId }, select: { name: true } }),
+    ]);
+    if (slips.length === 0) throw httpError(400, 'There is no payroll for this client and month yet (it must be at least in Review).');
+    slips.sort((a, b) => a.employee.employeeCode.localeCompare(b.employee.employeeCode));
+
+    let sheets;
+    if (type === 'PAYE') {
+      const rows = slips.map((p) => {
+        const amt = (...names) => (p.breakdown?.allowances || []).filter((a) => names.includes(norm(a.name))).reduce((n, a) => n + a.amount, 0);
+        const known = ['housing', 'transport', 'furniture', 'education', 'feeding', 'lunch', 'leave', '13thmonthbonus', '13thmonth', 'utility', 'entertainment', 'domestic'];
+        const other = (p.breakdown?.allowances || []).filter((a) => !known.includes(norm(a.name))).reduce((n, a) => n + a.amount, 0);
+        return [
+          `${p.employee.firstName} ${p.employee.lastName}`, normalisePaye(p.employee.payeNumber), 'Nigerian', p.employee.position?.title || '', 1,
+          round2(p.basicSalary), round2(amt('housing')), round2(amt('transport')), round2(amt('furniture')), round2(amt('education')), round2(amt('feeding', 'lunch')), 0,
+          round2(amt('leave')), 0, round2(amt('13thmonthbonus', '13thmonth')), round2(amt('utility')), round2(amt('entertainment', 'domestic') + other),
+          round2(p.nhf), 0, round2(p.pensionEmployee), 0, round2(p.basicSalary + p.grossAllowances), round2(p.paye),
+        ];
+      });
+      sheets = [{ name: 'PAYE', columns: PAYE_SCHEDULE_HEADERS.map((h) => ({ header: h, width: 18 })), rows }];
+    } else {
+      const monthName = MONTH_NAMES[month - 1].replace(/^./, (c) => c.toUpperCase());
+      const rows = slips.map((p) => {
+        const ee = round2(p.pensionEmployee);
+        const er = round2(employerPension(p));
+        const pfa = /^\d+$/.test(String(p.employee.pensionAdmin || '').trim()) ? Number(p.employee.pensionAdmin) : '';
+        return [config?.employerCode || '', monthName, year, p.employee.employeeCode, normaliseRsa(p.employee.pensionRSA), `${p.employee.firstName} ${p.employee.lastName}`, ee, er, '', '', '', round2(ee + er), 'MAN', pfa];
+      });
+      sheets = [
+        { name: 'Schedule Template', columns: PENCOM_HEADERS.map((h) => ({ header: h, width: 22 })), rows },
+        { name: 'Contribution Types', columns: [{ header: CONTRIBUTION_TYPES[0][0], width: 22 }, { header: CONTRIBUTION_TYPES[0][1], width: 36 }, { header: CONTRIBUTION_TYPES[0][2], width: 90 }], rows: CONTRIBUTION_TYPES.slice(1) },
+      ];
+    }
+    const built = await buildTable(sheets, format);
+    await logPayroll(req, { action: `PAYROLL_${type}_SCHEDULE_EXPORTED`, clientId, description: `${type} schedule generated for ${client?.name} (${month}/${year}, ${slips.length} row(s))`, metadata: { format, rows: slips.length } });
+    sendTable(res, built, `${type === 'PAYE' ? 'paye' : 'pension'}-schedule-${client?.name || 'client'}-${year}-${String(month).padStart(2, '0')}`);
   } catch (err) { next(err); }
 });
 

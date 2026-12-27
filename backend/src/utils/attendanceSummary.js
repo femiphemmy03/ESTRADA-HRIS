@@ -23,21 +23,7 @@ function monthRangeLagos(month, year) {
   };
 }
 
-export async function getDaysPresent(employeeId, month, year) {
-  const { start, end } = monthRangeLagos(month, year);
-  const rows = await prisma.attendance.findMany({
-    where: { employeeId, date: { gte: start, lt: end } },
-    select: { date: true, status: true },
-  });
-
-  let leaveRequests = [];
-  if (rows.some((r) => r.status === 'ON_LEAVE')) {
-    leaveRequests = await prisma.leaveRequest.findMany({
-      where: { employeeId, status: 'APPROVED', startDate: { lt: end }, endDate: { gte: start } },
-      include: { leaveType: { select: { isPaid: true } } },
-    });
-  }
-
+function countDays(rows, leaveRequests) {
   let days = 0;
   const counts = {};
   for (const r of rows) {
@@ -51,6 +37,39 @@ export async function getDaysPresent(employeeId, month, year) {
     }
   }
   return { daysPresent: days, counts };
+}
+
+export async function getDaysPresent(employeeId, month, year) {
+  const map = await getDaysPresentBulk([employeeId], month, year);
+  return map.get(employeeId) || { daysPresent: 0, counts: {}, hasRecords: false };
+}
+
+/** Same counting for many employees with two queries in total. Returns Map(employeeId -> { daysPresent, counts, hasRecords }). */
+export async function getDaysPresentBulk(employeeIds, month, year) {
+  const result = new Map();
+  if (!employeeIds.length) return result;
+  const { start, end } = monthRangeLagos(month, year);
+  const rows = await prisma.attendance.findMany({
+    where: { employeeId: { in: employeeIds }, date: { gte: start, lt: end } },
+    select: { employeeId: true, date: true, status: true },
+  });
+  const byEmp = new Map();
+  rows.forEach((r) => { if (!byEmp.has(r.employeeId)) byEmp.set(r.employeeId, []); byEmp.get(r.employeeId).push(r); });
+
+  const withLeave = [...byEmp.entries()].filter(([, list]) => list.some((r) => r.status === 'ON_LEAVE')).map(([id]) => id);
+  const leaves = withLeave.length
+    ? await prisma.leaveRequest.findMany({
+        where: { employeeId: { in: withLeave }, status: 'APPROVED', startDate: { lt: end }, endDate: { gte: start } },
+        include: { leaveType: { select: { isPaid: true } } },
+      })
+    : [];
+
+  for (const id of employeeIds) {
+    const list = byEmp.get(id) || [];
+    const { daysPresent, counts } = countDays(list, leaves.filter((l) => l.employeeId === id));
+    result.set(id, { daysPresent, counts, hasRecords: list.length > 0 });
+  }
+  return result;
 }
 
 /** Returns { requiredDays, daysPresent, factor, counts } or null when this employee's rule has no proration. */

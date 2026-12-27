@@ -16,6 +16,7 @@ import { getRuleForEmployee } from '../utils/attendanceRules.js';
 import { getProration } from '../utils/attendanceSummary.js';
 import { disburseSalary } from '../utils/wallet.js';
 import { notifyUsers, notifyClientAdmins } from '../utils/notify.js';
+import { computeEmployerCosts } from '../utils/employerCosts.js';
 import { httpError } from '../utils/httpError.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -263,7 +264,7 @@ router.get('/runs', requireRole(...VIEW_ROLES), async (req, res, next) => {
     const runs = await prisma.payrollRun.findMany({
       where: scope.all ? {} : { clientId: { in: scope.clientIds } }, // legacy (client-less) runs are Super Admin only
       orderBy: [{ year: 'desc' }, { month: 'desc' }],
-      include: { client: { select: { id: true, name: true } } },
+      include: { client: { select: { id: true, name: true, payrollConfig: { select: { mode: true } } } } },
     });
     res.json({ runs });
   } catch (err) { next(err); }
@@ -274,6 +275,18 @@ router.post('/runs/:id/process', requireRole(...PAYROLL_ROLES), async (req, res,
     const run = await loadRun(req, req.params.id);
     if (!['DRAFT', 'REVIEW', 'REJECTED'].includes(run.status)) {
       return res.status(400).json({ message: 'This run has already been submitted for approval and can no longer be reprocessed. Reject it back to Review first if changes are needed.' });
+    }
+
+    // Per-client payroll settings: the rates used for employer costs / the invoice to the client.
+    const config = run.clientId ? await prisma.clientPayrollConfig.findUnique({ where: { clientId: run.clientId } }) : null;
+
+    // Both routes work for every client. Warn before replacing figures that came from an uploaded sheet.
+    const sheetSourced = await prisma.payslip.count({ where: { payrollRunId: run.id, breakdown: { path: ['source'], equals: 'SHEET' } } });
+    if (sheetSourced > 0 && req.body?.confirmOverwrite !== true) {
+      return res.status(409).json({
+        code: 'OVERWRITE_SHEET', count: sheetSourced,
+        message: `This run has ${sheetSourced} payslip(s) imported from an uploaded sheet. Processing in the HRIS will replace them with calculated figures. Confirm to continue.`,
+      });
     }
 
     // A run covers one client's active employees. (Legacy client-less runs, Super Admin only, cover everyone.)
@@ -301,10 +314,20 @@ router.post('/runs/:id/process', requireRole(...PAYROLL_ROLES), async (req, res,
         prorationFactor: proration ? proration.factor : 1,
         attendanceInfo: proration ? { daysPresent: proration.daysPresent, requiredDays: proration.requiredDays, counts: proration.counts } : null,
       });
+      // Employer costs + invoice amounts from this client's own settings (nothing assumed if unset)
+      const named = (name) => (computed.breakdown.allowances || []).filter((a) => a.name.toLowerCase() === name).reduce((n, a) => n + a.amount, 0);
+      const employer = run.clientId
+        ? computeEmployerCosts({
+            payableGross: computed.basicSalary + computed.grossAllowances,
+            basic: computed.basicSalary, housing: named('housing'), transport: named('transport'),
+            net: computed.netPay, config,
+          })
+        : null;
+      const data = employer ? { ...computed, breakdown: { ...computed.breakdown, employer } } : computed;
       const payslip = await prisma.payslip.upsert({
         where: { payrollRunId_employeeId: { payrollRunId: run.id, employeeId: emp.id } },
-        update: computed,
-        create: { payrollRunId: run.id, employeeId: emp.id, ...computed },
+        update: data,
+        create: { payrollRunId: run.id, employeeId: emp.id, ...data },
       });
       results.push(payslip);
     }

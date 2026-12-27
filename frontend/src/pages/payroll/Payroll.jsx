@@ -6,6 +6,8 @@ import PayrollSheetModal from './PayrollSheetModal.jsx';
 import RunReportModal from './RunReportModal.jsx';
 import StatutoryTab from './StatutoryTab.jsx';
 import PayrollHistory from './PayrollHistory.jsx';
+import ClientPayrollSettings from './ClientPayrollSettings.jsx';
+import SalaryWorkspace from './SalaryWorkspace.jsx';
 
 export default function Payroll() {
   const { user } = useAuth();
@@ -14,7 +16,7 @@ export default function Payroll() {
   const [tab, setTab] = useState(canRunPayroll || canApprove ? 'Runs' : 'My Payslips');
   const tabs = [
     ...(canRunPayroll || canApprove ? ['Runs'] : []),
-    ...(canRunPayroll ? ['Salary Structures', 'Statutory Settings', 'PAYE', 'Pension', 'History & Reports'] : []),
+    ...(canRunPayroll ? ['Salary', 'Statutory Settings', 'Client Settings', 'PAYE', 'Pension', 'History & Reports'] : []),
     'My Payslips',
   ];
 
@@ -27,8 +29,9 @@ export default function Payroll() {
         ))}
       </div>
       {tab === 'Runs' && <PayrollRuns canRunPayroll={canRunPayroll} canApprove={canApprove} />}
-      {tab === 'Salary Structures' && <SalaryStructures />}
+      {tab === 'Salary' && <SalaryWorkspace canRunPayroll={canRunPayroll} goToRuns={() => setTab('Runs')} />}
       {tab === 'Statutory Settings' && <StatutorySettings />}
+      {tab === 'Client Settings' && <ClientPayrollSettings />}
       {tab === 'PAYE' && <StatutoryTab type="PAYE" />}
       {tab === 'Pension' && <StatutoryTab type="PENSION" />}
       {tab === 'History & Reports' && <PayrollHistory />}
@@ -118,6 +121,26 @@ function PayrollRuns({ canRunPayroll, canApprove }) {
       if (selectedRun === runId) viewPayslips(runId);
     } catch (err) {
       setError(err.response?.data?.message || 'Action failed');
+    }
+  }
+
+  // Process in the HRIS; asks first if that would replace figures imported from a sheet.
+  async function processRun(runId) {
+    setError('');
+    setNotice('');
+    const post = (confirmOverwrite) => api.post(`/payroll/runs/${runId}/process`, confirmOverwrite ? { confirmOverwrite: true } : {});
+    try {
+      try {
+        await post(false);
+      } catch (err) {
+        if (err.response?.status !== 409) throw err;
+        if (!window.confirm(err.response.data.message)) return;
+        await post(true);
+      }
+      await loadRuns();
+      if (selectedRun === runId) viewPayslips(runId);
+    } catch (err) {
+      setError(err.response?.data?.message || 'Could not calculate payroll.');
     }
   }
 
@@ -256,7 +279,10 @@ function PayrollRuns({ canRunPayroll, canApprove }) {
             {runs.map((r) => (
               <tr key={r.id} className={selectedRun === r.id ? 'bg-orange-50/50 dark:bg-slate-800/40' : ''}>
                 <td className="px-4 py-3">{r.month}/{r.year}</td>
-                <td className="px-4 py-3">{r.client?.name || <span className="text-slate-400">Legacy (all clients)</span>}</td>
+                <td className="px-4 py-3">
+                  {r.client?.name || <span className="text-slate-400">Legacy (all clients)</span>}
+                  {r.client && <span className="block text-[11px] text-slate-400">{r.client.payrollConfig?.mode === 'SHEET' ? 'Usually from an uploaded sheet' : 'Usually calculated in the HRIS'}</span>}
+                </td>
                 <td className="px-4 py-3">
                   <StatusBadge status={r.status} />
                   <p className="text-xs text-slate-400 mt-1">{STATUS_HINTS[r.status]}</p>
@@ -266,7 +292,7 @@ function PayrollRuns({ canRunPayroll, canApprove }) {
                 </td>
                 <td className="px-4 py-3 flex flex-wrap gap-2">
                   {canRunPayroll && ['DRAFT', 'REVIEW', 'REJECTED'].includes(r.status) && (
-                    <button onClick={() => act('process', r.id)} className="btn-secondary text-xs">Process</button>
+                    <button onClick={() => processRun(r.id)} className={r.client?.payrollConfig?.mode === 'SHEET' ? 'btn-secondary text-xs' : 'btn-primary text-xs'}>Calculate in HRIS</button>
                   )}
                   {canRunPayroll && r.status === 'REVIEW' && (
                     <button onClick={() => act('submit-for-approval', r.id)} className="btn-primary text-xs">Submit for Approval</button>
@@ -284,7 +310,7 @@ function PayrollRuns({ canRunPayroll, canApprove }) {
                     </>
                   )}
                   {canRunPayroll && r.clientId && ['DRAFT', 'REVIEW', 'REJECTED'].includes(r.status) && (
-                    <button onClick={() => setSheetRun(r)} className="btn-secondary text-xs">Template / Upload sheet</button>
+                    <button onClick={() => setSheetRun(r)} className={r.client?.payrollConfig?.mode === 'SHEET' ? 'btn-primary text-xs' : 'btn-secondary text-xs'}>Template / Upload sheet</button>
                   )}
                   <button onClick={() => viewPayslips(r.id)} className="btn-secondary text-xs">View Summary</button>
                   {r.clientId && <button onClick={() => setReportRun(r)} className="btn-secondary text-xs">Report</button>}
@@ -433,157 +459,6 @@ function PayrollRuns({ canRunPayroll, canApprove }) {
         />
       )}
       {reportRun && <RunReportModal run={reportRun} onClose={() => setReportRun(null)} />}
-    </div>
-  );
-}
-
-function SalaryStructures() {
-  const [employees, setEmployees] = useState([]);
-  const [employeeId, setEmployeeId] = useState('');
-  const [basicSalary, setBasicSalary] = useState('');
-  const [housing, setHousing] = useState('');
-  const [transport, setTransport] = useState('');
-  const [payeEnabled, setPayeEnabled] = useState(false);
-  const [pensionEnabled, setPensionEnabled] = useState(false);
-  const [nhfEnabled, setNhfEnabled] = useState(false);
-  const [otherAllowances, setOtherAllowances] = useState([]);
-  const [deductions, setDeductions] = useState([]);
-
-  useEffect(() => { api.get('/employees').then((r) => setEmployees(r.data.employees)); }, []);
-
-  async function loadStructure(id) {
-    setEmployeeId(id);
-    const { data } = await api.get(`/payroll/salary-structure/${id}`);
-    const allowances = data.structure?.allowances || [];
-    const housingEntry = allowances.find((a) => a.name.toLowerCase() === 'housing');
-    const transportEntry = allowances.find((a) => a.name.toLowerCase() === 'transport');
-    const rest = allowances.filter((a) => !['housing', 'transport'].includes(a.name.toLowerCase()));
-
-    setBasicSalary(data.structure?.basicSalary ?? '');
-    setHousing(housingEntry?.amount ?? '');
-    setTransport(transportEntry?.amount ?? '');
-    setOtherAllowances(rest);
-    setDeductions(data.structure?.deductions || []);
-    setPayeEnabled(data.structure?.payeEnabled ?? false);
-    setPensionEnabled(data.structure?.pensionEnabled ?? false);
-    setNhfEnabled(data.structure?.nhfEnabled ?? false);
-  }
-
-  function addOtherAllowance() {
-    setOtherAllowances([...otherAllowances, { name: '', amount: 0 }]);
-  }
-  function updateOtherAllowance(idx, key, value) {
-    const list = [...otherAllowances];
-    list[idx] = { ...list[idx], [key]: key === 'amount' ? Number(value) : value };
-    setOtherAllowances(list);
-  }
-  function removeOtherAllowance(idx) {
-    setOtherAllowances(otherAllowances.filter((_, i) => i !== idx));
-  }
-
-  function addDeduction() {
-    setDeductions([...deductions, { name: '', amount: 0 }]);
-  }
-  function updateDeduction(idx, key, value) {
-    const list = [...deductions];
-    list[idx] = { ...list[idx], [key]: key === 'amount' ? Number(value) : value };
-    setDeductions(list);
-  }
-
-  async function save() {
-    const allowances = [
-      { name: 'Housing', amount: Number(housing) || 0 },
-      { name: 'Transport', amount: Number(transport) || 0 },
-      ...otherAllowances,
-    ];
-    await api.put('/payroll/salary-structure', {
-      employeeId,
-      basicSalary: Number(basicSalary) || 0,
-      allowances,
-      deductions,
-      payeEnabled,
-      pensionEnabled,
-      nhfEnabled,
-    });
-    alert('Salary structure saved');
-  }
-
-  return (
-    <div className="card p-6 space-y-5">
-      <div>
-        <label className="label">Employee</label>
-        <select className="input" value={employeeId} onChange={(e) => loadStructure(e.target.value)}>
-          <option value="">Select employee…</option>
-          {employees.map((e) => <option key={e.id} value={e.id}>{e.firstName} {e.lastName} ({e.employeeCode})</option>)}
-        </select>
-      </div>
-
-      {employeeId && (
-        <>
-          <div>
-            <p className="label !mb-2">Basic + Housing + Transport (BHT)</p>
-            <div className="grid sm:grid-cols-3 gap-3">
-              <div>
-                <label className="label">Basic Salary</label>
-                <input type="number" className="input" value={basicSalary} onChange={(e) => setBasicSalary(e.target.value)} />
-              </div>
-              <div>
-                <label className="label">Housing Allowance</label>
-                <input type="number" className="input" value={housing} onChange={(e) => setHousing(e.target.value)} />
-              </div>
-              <div>
-                <label className="label">Transport Allowance</label>
-                <input type="number" className="input" value={transport} onChange={(e) => setTransport(e.target.value)} />
-              </div>
-            </div>
-          </div>
-
-          <div>
-            <p className="label !mb-2">Statutory Deductions</p>
-            <p className="text-xs text-slate-400 mb-3">
-              Off by default for every employee — turn on only what actually applies to this person. Rates come from Statutory Settings.
-            </p>
-            <div className="flex flex-wrap gap-5">
-              <label className="flex items-center gap-2 text-sm text-slate-600 dark:text-slate-300">
-                <input type="checkbox" checked={payeEnabled} onChange={(e) => setPayeEnabled(e.target.checked)} className="h-4 w-4 accent-estrada-red" />
-                Apply PAYE
-              </label>
-              <label className="flex items-center gap-2 text-sm text-slate-600 dark:text-slate-300">
-                <input type="checkbox" checked={pensionEnabled} onChange={(e) => setPensionEnabled(e.target.checked)} className="h-4 w-4 accent-estrada-red" />
-                Apply Pension
-              </label>
-              <label className="flex items-center gap-2 text-sm text-slate-600 dark:text-slate-300">
-                <input type="checkbox" checked={nhfEnabled} onChange={(e) => setNhfEnabled(e.target.checked)} className="h-4 w-4 accent-estrada-red" />
-                Apply NHF
-              </label>
-            </div>
-          </div>
-
-          <div>
-            <div className="flex justify-between items-center mb-2"><label className="label !mb-0">Other Allowances</label><button onClick={addOtherAllowance} className="text-xs text-estrada-red">+ Add</button></div>
-            {otherAllowances.map((a, i) => (
-              <div key={i} className="flex gap-2 mb-2">
-                <input className="input" placeholder="Name (e.g. Bonus)" value={a.name} onChange={(e) => updateOtherAllowance(i, 'name', e.target.value)} />
-                <input type="number" className="input w-32" placeholder="Amount" value={a.amount} onChange={(e) => updateOtherAllowance(i, 'amount', e.target.value)} />
-                <button onClick={() => removeOtherAllowance(i)} className="text-red-600 text-xs px-2">✕</button>
-              </div>
-            ))}
-            {otherAllowances.length === 0 && <p className="text-xs text-slate-400">None — Basic, Housing, and Transport cover the default structure.</p>}
-          </div>
-
-          <div>
-            <div className="flex justify-between items-center mb-2"><label className="label !mb-0">Other Deductions</label><button onClick={addDeduction} className="text-xs text-estrada-red">+ Add</button></div>
-            {deductions.map((d, i) => (
-              <div key={i} className="flex gap-2 mb-2">
-                <input className="input" placeholder="Name" value={d.name} onChange={(e) => updateDeduction(i, 'name', e.target.value)} />
-                <input type="number" className="input w-32" placeholder="Amount" value={d.amount} onChange={(e) => updateDeduction(i, 'amount', e.target.value)} />
-              </div>
-            ))}
-          </div>
-
-          <button onClick={save} className="btn-primary">Save Salary Structure</button>
-        </>
-      )}
     </div>
   );
 }

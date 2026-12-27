@@ -13,10 +13,16 @@ const errMsg = (err, fallback) => err?.response?.data?.message || fallback;
 export default function Wallet() {
   const { user } = useAuth();
   const canFund = FUND_ROLES.includes(user?.role);
-  const [tab, setTab] = useState('My Wallet');
+  const isSuper = user?.role === 'SUPER_ADMIN';
+  // The Super Admin is the control room, not an employee: no personal wallet or loans, only client wallets.
+  const [tab, setTab] = useState(isSuper ? 'Client Wallets' : 'My Wallet');
   const [unread, setUnread] = useState(0);
 
-  const tabs = ['My Wallet', 'Loans', ...(canFund ? [user?.role === 'SUPER_ADMIN' ? 'Client Wallets' : 'Fund Client Wallet'] : []), 'Notifications'];
+  const tabs = [
+    ...(isSuper ? [] : ['My Wallet', 'Loans']),
+    ...(canFund ? [isSuper ? 'Client Wallets' : 'Fund Client Wallet'] : []),
+    'Notifications',
+  ];
 
   useEffect(() => {
     api.get('/wallet/notifications').then((r) => setUnread(r.data.unreadCount)).catch(() => {});

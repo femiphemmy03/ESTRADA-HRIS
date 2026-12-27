@@ -41,6 +41,10 @@ function fundingInstructions() {
 // ---------- My wallet (everyone) ----------
 router.get('/me', async (req, res, next) => {
   try {
+    // The Super Admin is the control room, not an employee: no personal wallet, payslip or withdrawals.
+    if (req.user.role === 'SUPER_ADMIN') {
+      return res.status(403).json({ message: 'The Super Admin account has no personal wallet.' });
+    }
     const wallet = await ensurePersonalWallet(req.user);
     const transactions = await prisma.walletTransaction.findMany({
       where: { walletId: wallet.id },

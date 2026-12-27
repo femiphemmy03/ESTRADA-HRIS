@@ -231,7 +231,18 @@ function ScheduleUpload({ type, clients, clientId, year, onSaved, setError }) {
   const [result, setResult] = useState(null);
   const [filter, setFilter] = useState('ALL');
   const [busy, setBusy] = useState(false);
+  const [applyIds, setApplyIds] = useState(true);
   const target = clientId || (clients.length === 1 ? clients[0].id : '');
+
+  async function downloadPrefilled(format) {
+    if (!target) { setError('Choose a client above first.'); return; }
+    setError('');
+    try {
+      await downloadFile('/statutory/export-schedule', { type, clientId: target, month, year: yr, format }, `${type === 'PAYE' ? 'paye' : 'pension'}-schedule-${yr}-${String(month).padStart(2, '0')}.${format}`);
+    } catch {
+      setError('Could not generate the schedule. Payroll for this client and month must exist (at least in Review).');
+    }
+  }
 
   useEffect(() => setYr(year), [year]);
 
@@ -242,11 +253,11 @@ function ScheduleUpload({ type, clients, clientId, year, onSaved, setError }) {
     setError('');
     try {
       const contentBase64 = await readFileAsBase64(file);
-      const { data } = await api.post('/statutory/remittances', { type, clientId: target, month: Number(month), year: Number(yr), fileName: file.name, contentBase64, mode });
+      const { data } = await api.post('/statutory/remittances', { type, clientId: target, month: Number(month), year: Number(yr), fileName: file.name, contentBase64, mode, ...(mode === 'commit' ? { applyIds } : {}) });
       if (mode === 'commit') {
         setResult(null);
         setFile(null);
-        onSaved(`${type === 'PAYE' ? 'PAYE' : 'Pension'} schedule saved: ${data.lines.length} line(s).`);
+        onSaved(`${type === 'PAYE' ? 'PAYE' : 'Pension'} schedule saved: ${data.lines.length} line(s)${data.idsSaved ? `; ${data.idsSaved} ${type === 'PAYE' ? 'PAYE number(s)' : 'RSA PIN(s)'} saved to employee records` : ''}.`);
       } else {
         setResult(data);
       }
@@ -277,9 +288,15 @@ function ScheduleUpload({ type, clients, clientId, year, onSaved, setError }) {
         <input type="file" accept=".xlsx,.csv" className="text-sm" onChange={(e) => { setFile(e.target.files?.[0] || null); setResult(null); }} />
         <button disabled={!file || busy} onClick={() => send('preview')} className="btn-secondary">{busy ? 'Reading…' : 'Check file'}</button>
       </div>
+      <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+        <span>Need a starting file? Download this month's {type === 'PAYE' ? 'PAYE schedule' : 'pension schedule (PenCom template)'} pre-filled from payroll:</span>
+        <button onClick={() => downloadPrefilled(type === 'PAYE' ? 'csv' : 'xlsx')} className="btn-secondary text-xs">{type === 'PAYE' ? 'PAYE schedule (CSV)' : 'Pension schedule (Excel)'}</button>
+      </div>
 
       {sm && (
         <div className="space-y-3">
+          {result.warnings?.map((w, i) => <div key={i} className="bg-amber-50 dark:bg-amber-900/20 text-amber-700 dark:text-amber-300 text-sm px-3 py-2 rounded-lg">{w}</div>)}
+          {result.detected?.month && <p className="text-xs text-slate-500">The file says: {MONTHS[result.detected.month - 1]} {result.detected.year}{result.detected.employerCode ? ` · employer code ${result.detected.employerCode}` : ''}.</p>}
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
             <Tile label="Schedule total" value={naira(sm.total)} />
             <Tile label="Paid · valid number" value={`${sm.withValidId.count} · ${naira(sm.withValidId.amount)}`} />
@@ -288,6 +305,7 @@ function ScheduleUpload({ type, clients, clientId, year, onSaved, setError }) {
             <Tile label="Expected from payroll" value={naira(sm.expectedTotal)} />
             <Tile label="In payroll but NOT in schedule" value={`${sm.notRemittedCount} · ${naira(sm.notRemittedAmount)}`} accent={sm.notRemittedCount > 0} />
             <Tile label="Amount differs from payroll" value={sm.amountMismatches} accent={sm.amountMismatches > 0} />
+            <Tile label={`No ${type === 'PAYE' ? 'PAYE number' : 'RSA PIN'} anywhere`} value={sm.noIdAnywhere} accent={sm.noIdAnywhere > 0} />
           </div>
 
           <select className="input w-64" value={filter} onChange={(e) => setFilter(e.target.value)}>
@@ -333,8 +351,14 @@ function ScheduleUpload({ type, clients, clientId, year, onSaved, setError }) {
             </details>
           )}
 
+          {sm.idsCanBeSaved > 0 && (
+            <label className="flex items-start gap-2 text-sm text-slate-700 dark:text-slate-200">
+              <input type="checkbox" className="mt-0.5" checked={applyIds} onChange={(e) => setApplyIds(e.target.checked)} />
+              <span>Save the {sm.idsCanBeSaved} {type === 'PAYE' ? 'PAYE number(s)' : 'RSA PIN(s)'} found in this file onto the employee records that have none (numbers that look damaged or are shared by several rows are never saved).</span>
+            </label>
+          )}
           <div className="flex gap-2">
-            <button disabled={busy || sm.rows === 0} onClick={() => send('commit')} className="btn-primary">{busy ? 'Saving…' : `Save ${sm.rows} line(s) to history`}</button>
+            <button disabled={busy || sm.rows === 0 || result.periodMismatch} onClick={() => send('commit')} className="btn-primary">{busy ? 'Saving…' : `Save ${sm.rows} line(s) to history`}</button>
             <button onClick={() => setResult(null)} className="btn-secondary">Discard</button>
           </div>
         </div>

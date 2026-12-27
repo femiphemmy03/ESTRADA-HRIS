@@ -20,7 +20,8 @@ async function create(data) {
 }
 
 async function main() {
-  const users = await prisma.user.findMany({ include: { employee: { select: { id: true } } } });
+  // The Super Admin is the control room, not an employee, so gets no personal wallet.
+  const users = await prisma.user.findMany({ where: { role: { not: 'SUPER_ADMIN' } }, include: { employee: { select: { id: true } } } });
   let personal = 0;
   for (const u of users) {
     const exists = await prisma.wallet.findFirst({
