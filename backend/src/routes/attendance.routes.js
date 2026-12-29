@@ -7,6 +7,10 @@ import { distanceInMeters } from '../utils/geo.js';
 import { logActivity } from '../utils/activityLog.js';
 import { nowInLagos, minutesSinceMidnightLagos, lagosDateBoundary } from '../utils/timezone.js';
 import { getRuleForEmployee } from '../utils/attendanceRules.js';
+import { classifyDay, statusFromFlags } from '../utils/attendanceDay.js';
+import { buildMonthSummary, lagosYmd } from '../utils/attendanceMonth.js';
+import { getScope, canAccessEmployee } from '../utils/clientScope.js';
+import { httpError } from '../utils/httpError.js';
 
 const router = Router();
 router.use(requireAuth);
@@ -106,16 +110,10 @@ router.post('/check-out', async (req, res, next) => {
     }
 
     const rule = await getRuleForEmployee(employee);
-    const hoursWorked = (now - new Date(existing.checkInAt)) / (1000 * 60 * 60);
-
-    let status = existing.status;
-    if (rule) {
-      const shiftEndMin = parseHHMM(rule.shiftEnd);
-      const nowMin = minutesSinceMidnightLagos(now);
-      if (nowMin < shiftEndMin) status = 'EARLY_DEPARTURE';
-      else if (hoursWorked >= rule.overtimeThresholdHours) status = 'OVERTIME';
-      else if (hoursWorked < rule.halfDayHours) status = 'HALF_DAY';
-    }
+    // Late / early departure / overtime / half day are judged against the rule set by the Super Admin or Admin, in Lagos time.
+    const flags = classifyDay({ checkInAt: existing.checkInAt, checkOutAt: now, rule });
+    const hoursWorked = flags.hoursWorked ?? (now - new Date(existing.checkInAt)) / 36e5;
+    const status = rule ? statusFromFlags(flags) : existing.status;
 
     const attendance = await prisma.attendance.update({
       where: { employeeId_date: { employeeId: employee.id, date: today } },
@@ -135,6 +133,7 @@ router.post('/check-out', async (req, res, next) => {
 router.get('/me', async (req, res, next) => {
   try {
     const employee = await prisma.employee.findUnique({ where: { userId: req.user.id } });
+    if (!employee) return res.json({ attendances: [] }); // e.g. the Super Admin has no employee record and does not clock in
     const { from, to } = req.query;
     const attendances = await prisma.attendance.findMany({
       where: {
@@ -147,14 +146,24 @@ router.get('/me', async (req, res, next) => {
   } catch (err) { next(err); }
 });
 
+// Which employees the caller may see attendance for: Super Admin all, HR roles their assigned clients, Team Lead their team.
+async function employeeScopeWhere(req) {
+  if (req.user.role === 'SUPER_ADMIN') return {};
+  if (req.user.role === 'TEAM_LEAD') return { teamLeadId: req.user.employee?.id ?? '__none__' };
+  const scope = await getScope(req.user);
+  return { clientId: { in: scope.clientIds } };
+}
+
 router.get('/', requireRole('SUPER_ADMIN', 'HR_ADMIN', 'HR_MANAGER', 'PAYROLL_OFFICER', 'TEAM_LEAD'), async (req, res, next) => {
   try {
     const { employeeId, siteId, from, to } = req.query;
+    const scopeWhere = await employeeScopeWhere(req);
     const attendances = await prisma.attendance.findMany({
       where: {
         ...(employeeId ? { employeeId } : {}),
         ...(siteId ? { siteId } : {}),
         ...(from && to ? { date: { gte: parseLagosDateParam(from), lte: parseLagosDateParam(to) } } : {}),
+        employee: scopeWhere,
       },
       include: { employee: { select: { firstName: true, lastName: true, employeeCode: true } }, site: true },
       orderBy: { date: 'desc' },
@@ -185,60 +194,10 @@ router.post('/manual', requireRole('SUPER_ADMIN', 'HR_ADMIN', 'HR_MANAGER'), asy
 });
 
 // ---------------------------------------------------------
-// Monthly attendance report
+// Month-end summary per employee (Super Admin / Admin / HR / Payroll / Team Lead — each within their own scope)
 // ---------------------------------------------------------
-async function buildMonthlyReport({ month, year, siteId }) {
-  // Exclusive upper bound (start of next month, Lagos-local) — cleaner and avoids the
-  // hour-math bugs that come from trying to build an inclusive end-of-day instant.
-  const start = lagosDateBoundary(new Date(Date.UTC(year, month - 1, 1, 12)));
-  const end = lagosDateBoundary(new Date(Date.UTC(year, month, 1, 12)));
-
-  const records = await prisma.attendance.findMany({
-    where: {
-      date: { gte: start, lt: end },
-      ...(siteId ? { siteId } : {}),
-    },
-    include: {
-      employee: {
-        select: { id: true, firstName: true, lastName: true, employeeCode: true, site: { select: { name: true } } },
-      },
-    },
-  });
-
-  const byEmployee = {};
-  for (const r of records) {
-    if (!r.employee) continue;
-    const id = r.employee.id;
-    if (!byEmployee[id]) {
-      byEmployee[id] = {
-        employeeId: id,
-        firstName: r.employee.firstName,
-        lastName: r.employee.lastName,
-        employeeCode: r.employee.employeeCode,
-        siteName: r.employee.site?.name || null,
-        presentCount: 0,
-        lateCount: 0,
-        absentCount: 0,
-        halfDayCount: 0,
-        overtimeCount: 0,
-        onLeaveCount: 0,
-        remoteCount: 0,
-        totalHours: 0,
-      };
-    }
-    const row = byEmployee[id];
-    if (r.status === 'PRESENT') row.presentCount++;
-    if (r.status === 'LATE') row.lateCount++;
-    if (r.status === 'ABSENT') row.absentCount++;
-    if (r.status === 'HALF_DAY') row.halfDayCount++;
-    if (r.status === 'OVERTIME') row.overtimeCount++;
-    if (r.status === 'ON_LEAVE') row.onLeaveCount++;
-    if (r.workMode === 'REMOTE') row.remoteCount++;
-    row.totalHours += r.hoursWorked || 0;
-  }
-
-  return Object.values(byEmployee).sort((a, b) => a.lastName.localeCompare(b.lastName));
-}
+const SUMMARY_ROLES = ['SUPER_ADMIN', 'HR_ADMIN', 'HR_MANAGER', 'PAYROLL_OFFICER', 'TEAM_LEAD'];
+const EDIT_ROLES = ['SUPER_ADMIN', 'HR_ADMIN', 'HR_MANAGER'];
 
 const reportQuerySchema = z.object({
   month: z.coerce.number().min(1).max(12),
@@ -246,43 +205,167 @@ const reportQuerySchema = z.object({
   siteId: z.string().optional(),
 });
 
-router.get('/monthly-report', requireRole('SUPER_ADMIN', 'HR_ADMIN', 'HR_MANAGER', 'PAYROLL_OFFICER', 'TEAM_LEAD'), async (req, res, next) => {
+const EMP_SELECT = { id: true, firstName: true, lastName: true, employeeCode: true, siteId: true, clientId: true, dateHired: true, site: { select: { name: true } }, client: { select: { name: true } } };
+
+async function summaryEmployees(req, { siteId, employeeId } = {}) {
+  const scopeWhere = await employeeScopeWhere(req);
+  const base = { archived: false, employmentStatus: 'ACTIVE', ...scopeWhere, ...(employeeId ? { id: employeeId } : {}) };
+  // Only people assigned to a site can clock in, so only they can be counted present or absent.
+  const [employees, noSite] = await Promise.all([
+    prisma.employee.findMany({ where: { ...base, siteId: siteId || { not: null } }, select: EMP_SELECT }),
+    employeeId ? 0 : prisma.employee.count({ where: { ...base, siteId: null } }),
+  ]);
+  return { employees, noSite };
+}
+
+router.get('/monthly-report', requireRole(...SUMMARY_ROLES), async (req, res, next) => {
   try {
     const { month, year, siteId } = reportQuerySchema.parse(req.query);
-    const report = await buildMonthlyReport({ month, year, siteId });
-    res.json({ report });
+    const { employees, noSite } = await summaryEmployees(req, { siteId });
+    const { rows, asOf } = await buildMonthSummary({ month, year, employees });
+    res.json({ report: rows, month, year, asOf, excludedNoSite: noSite });
   } catch (err) { next(err); }
 });
 
 router.get('/monthly-report/export', requireRole('SUPER_ADMIN', 'HR_ADMIN', 'HR_MANAGER', 'PAYROLL_OFFICER'), async (req, res, next) => {
   try {
     const { month, year, siteId } = reportQuerySchema.parse(req.query);
-    const report = await buildMonthlyReport({ month, year, siteId });
+    const { employees } = await summaryEmployees(req, { siteId });
+    const { rows } = await buildMonthSummary({ month, year, employees });
 
     const workbook = new ExcelJS.Workbook();
     const sheet = workbook.addWorksheet(`Attendance ${month}-${year}`);
     sheet.columns = [
-      { header: 'Employee Code', key: 'employeeCode', width: 18 },
+      { header: 'Employee Code', key: 'employeeCode', width: 16 },
       { header: 'Name', key: 'name', width: 26 },
+      { header: 'Client', key: 'clientName', width: 22 },
       { header: 'Site', key: 'siteName', width: 22 },
-      { header: 'Present', key: 'presentCount', width: 10 },
-      { header: 'Late', key: 'lateCount', width: 10 },
-      { header: 'Absent', key: 'absentCount', width: 10 },
-      { header: 'Half Day', key: 'halfDayCount', width: 10 },
-      { header: 'Overtime', key: 'overtimeCount', width: 10 },
-      { header: 'On Leave', key: 'onLeaveCount', width: 10 },
-      { header: 'Remote Days', key: 'remoteCount', width: 12 },
+      { header: 'Working Days', key: 'workingDays', width: 13 },
+      { header: 'Days Present', key: 'present', width: 13 },
+      { header: 'Days Absent', key: 'absent', width: 12 },
+      { header: 'Days Late', key: 'late', width: 11 },
+      { header: 'Days Overtime', key: 'overtime', width: 14 },
+      { header: 'Early Departures', key: 'earlyDeparture', width: 16 },
+      { header: 'No Clock Out', key: 'noClockOut', width: 13 },
+      { header: 'Half Days', key: 'halfDays', width: 10 },
+      { header: 'On Leave', key: 'onLeave', width: 10 },
+      { header: 'Public Holidays', key: 'holidays', width: 15 },
+      { header: 'Remote Days', key: 'remote', width: 12 },
       { header: 'Total Hours', key: 'totalHours', width: 12 },
+      { header: 'Summary', key: 'sentence', width: 90 },
     ];
-    report.forEach((r) => {
-      sheet.addRow({ ...r, name: `${r.firstName} ${r.lastName}`, totalHours: Math.round(r.totalHours * 100) / 100 });
-    });
+    sheet.getRow(1).font = { bold: true };
+    sheet.views = [{ state: 'frozen', ySplit: 1 }];
+    rows.forEach((r) => sheet.addRow(r));
 
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
-    res.setHeader('Content-Disposition', `attachment; filename=attendance-report-${month}-${year}.xlsx`);
+    res.setHeader('Content-Disposition', `attachment; filename=attendance-summary-${month}-${year}.xlsx`);
     await workbook.xlsx.write(res);
     res.end();
   } catch (err) { next(err); }
+});
+
+// One employee, one month: the summary line + every day with times (Lagos), flags and what applied.
+router.get('/monthly-report/:employeeId', requireRole(...SUMMARY_ROLES), async (req, res, next) => {
+  try {
+    const { month, year } = reportQuerySchema.parse(req.query);
+    const { employees } = await summaryEmployees(req, { employeeId: req.params.employeeId });
+    if (!employees.length) throw httpError(404, 'Employee not found, not active, not assigned to a site, or not in your scope.');
+    const { rows, details } = await buildMonthSummary({ month, year, employees, withDays: true });
+    res.json({ summary: rows[0], ...details[employees[0].id], month, year });
+  } catch (err) { next(err); }
+});
+
+// ---------------------------------------------------------
+// Correct a day's sign-in / clock-out time (Super Admin, Admin, HR Manager)
+// ---------------------------------------------------------
+const hhmm = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Use HH:MM (24-hour, Lagos time)');
+const dayFixSchema = z.object({
+  employeeId: z.string(),
+  date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  checkIn: hhmm.nullable().optional(),
+  checkOut: hhmm.nullable().optional(),
+  notes: z.string().max(300).optional(),
+});
+
+router.patch('/day', requireRole(...EDIT_ROLES), async (req, res, next) => {
+  try {
+    const data = dayFixSchema.parse(req.body);
+    const employee = await prisma.employee.findUnique({ where: { id: data.employeeId }, include: { site: true } });
+    if (!employee) throw httpError(404, 'Employee not found');
+    if (!(await canAccessEmployee(req.user, employee))) throw httpError(403, 'You do not have access to this employee.');
+    if (data.date > lagosYmd(new Date())) throw httpError(400, 'You cannot record attendance for a future date.');
+
+    const date = parseLagosDateParam(data.date);
+    const existing = await prisma.attendance.findUnique({ where: { employeeId_date: { employeeId: employee.id, date } } });
+    const at = (t) => new Date(`${data.date}T${t}:00+01:00`); // Lagos wall-clock time -> the correct instant
+
+    const checkInAt = data.checkIn === undefined ? existing?.checkInAt ?? null : data.checkIn ? at(data.checkIn) : null;
+    const checkOutAt = data.checkOut === undefined ? existing?.checkOutAt ?? null : data.checkOut ? at(data.checkOut) : null;
+    if (!checkInAt) throw httpError(400, 'A sign-in time is required.');
+    if (checkOutAt && checkOutAt <= checkInAt) throw httpError(400, 'The clock-out time must be after the sign-in time.');
+
+    const rule = await getRuleForEmployee(employee);
+    const flags = classifyDay({ checkInAt, checkOutAt, rule });
+    const status = rule ? statusFromFlags(flags) : 'PRESENT';
+
+    const record = await prisma.attendance.upsert({
+      where: { employeeId_date: { employeeId: employee.id, date } },
+      update: { checkInAt, checkOutAt, hoursWorked: flags.hoursWorked, status, ...(data.notes ? { notes: data.notes } : {}) },
+      create: { employeeId: employee.id, siteId: employee.siteId, date, checkInAt, checkOutAt, hoursWorked: flags.hoursWorked, status, workMode: 'ONSITE', notes: data.notes || 'Entered by HR' },
+    });
+    await logActivity({
+      employeeId: employee.id, actorUserId: req.user.id, action: 'ATTENDANCE_TIME_CORRECTED', module: 'ATTENDANCE', clientId: employee.clientId || undefined,
+      description: `Attendance for ${data.date} corrected: sign-in ${data.checkIn ?? (existing?.checkInAt ? 'unchanged' : '—')}, clock-out ${data.checkOut ?? (existing?.checkOutAt ? 'unchanged' : '—')} (Lagos time)`,
+      metadata: { before: existing ? { checkInAt: existing.checkInAt, checkOutAt: existing.checkOutAt, status: existing.status } : null, after: { checkInAt, checkOutAt, status }, notes: data.notes },
+    });
+    res.json({ attendance: record, flags });
+  } catch (err) { next(err); }
+});
+
+// ---------------------------------------------------------
+// Public holidays — never counted as absences
+// ---------------------------------------------------------
+router.get('/holidays', requireRole(...SUMMARY_ROLES), async (req, res, next) => {
+  try {
+    const year = Number(req.query.year) || Number(lagosYmd(new Date()).slice(0, 4));
+    const start = parseLagosDateParam(`${year}-01-01`);
+    const end = parseLagosDateParam(`${year + 1}-01-01`);
+    const rows = await prisma.publicHoliday.findMany({ where: { date: { gte: start, lt: end } }, orderBy: { date: 'asc' } });
+    res.json({ holidays: rows.map((h) => ({ id: h.id, name: h.name, date: lagosYmd(h.date) })) });
+  } catch (err) { next(err); }
+});
+
+router.post('/holidays', requireRole(...EDIT_ROLES), async (req, res, next) => {
+  try {
+    const { date, name } = z.object({ date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/), name: z.string().min(1).max(100) }).parse(req.body);
+    const holiday = await prisma.publicHoliday.upsert({
+      where: { date: parseLagosDateParam(date) },
+      update: { name },
+      create: { date: parseLagosDateParam(date), name, createdById: req.user.id },
+    });
+    await logActivity({ actorUserId: req.user.id, action: 'ATTENDANCE_HOLIDAY_SET', module: 'ATTENDANCE', description: `Public holiday "${name}" set for ${date}` });
+    res.status(201).json({ holiday: { id: holiday.id, name: holiday.name, date } });
+  } catch (err) { next(err); }
+});
+
+router.delete('/holidays/:id', requireRole(...EDIT_ROLES), async (req, res, next) => {
+  try {
+    const h = await prisma.publicHoliday.findUnique({ where: { id: req.params.id } });
+    if (!h) throw httpError(404, 'Holiday not found');
+    await prisma.publicHoliday.delete({ where: { id: h.id } });
+    await logActivity({ actorUserId: req.user.id, action: 'ATTENDANCE_HOLIDAY_REMOVED', module: 'ATTENDANCE', description: `Public holiday "${h.name}" (${lagosYmd(h.date)}) removed` });
+    res.status(204).send();
+  } catch (err) { next(err); }
+});
+
+// ---------------------------------------------------------
+// Time check — shows the clock the HRIS judges attendance by (Lagos), so a mismatch is obvious at a glance
+// ---------------------------------------------------------
+router.get('/time-check', (req, res) => {
+  const now = new Date();
+  const lagosNow = new Intl.DateTimeFormat('en-GB', { timeZone: 'Africa/Lagos', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }).format(now);
+  res.json({ serverUtc: now.toISOString(), lagosNow, timeZone: 'Africa/Lagos', utcOffset: '+01:00' });
 });
 
 export default router;

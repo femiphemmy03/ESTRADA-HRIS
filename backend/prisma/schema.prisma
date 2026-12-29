@@ -833,3 +833,14 @@ model StatutoryRemittanceLine {
 
   @@index([remittanceId])
 }
+
+// ==========================================================
+// PUBLIC HOLIDAYS (so a holiday is never counted as an absence)
+// ==========================================================
+model PublicHoliday {
+  id          String   @id @default(uuid())
+  date        DateTime @unique // Lagos midnight of the holiday
+  name        String
+  createdById String?
+  createdAt   DateTime @default(now())
+}
