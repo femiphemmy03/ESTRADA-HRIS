@@ -56,14 +56,20 @@ export async function buildMonthSummary({ month, year, employees, withDays = fal
 
   const [records, holidays, leaves] = await Promise.all([
     prisma.attendance.findMany({ where: { employeeId: { in: ids }, date: { gte: start, lt: end } } }),
-    prisma.publicHoliday.findMany({ where: { date: { gte: start, lt: end } } }),
+    prisma.publicHoliday.findMany({ where: { date: { gte: new Date(start.getTime() - DAY_MS), lt: new Date(end.getTime() + DAY_MS) } } }),
     prisma.leaveRequest.findMany({
       where: { employeeId: { in: ids }, status: 'APPROVED', startDate: { lt: end }, endDate: { gte: start } },
       select: { employeeId: true, startDate: true, endDate: true },
     }),
   ]);
 
-  const holidayByDay = new Map(holidays.map((h) => [h.date.getTime(), h.name]));
+  // Holidays match by Lagos calendar date. siteId = null means company-wide; otherwise that site only.
+  const holidaysByYmd = new Map();
+  holidays.forEach((h) => {
+    const k = lagosYmd(h.date);
+    if (!holidaysByYmd.has(k)) holidaysByYmd.set(k, []);
+    holidaysByYmd.get(k).push(h);
+  });
   const recByEmp = new Map();
   records.forEach((r) => {
     if (!recByEmp.has(r.employeeId)) recByEmp.set(r.employeeId, new Map());
@@ -97,7 +103,7 @@ export async function buildMonthSummary({ month, year, employees, withDays = fal
       const weekday = WEEKDAY[new Date(Date.UTC(year, month - 1, i + 1)).getUTCDay()];
       const working = workingSet.has(weekday);
       const rec = empRecs.get(dayMs);
-      const holiday = holidayByDay.get(dayMs) || (rec?.status === 'PUBLIC_HOLIDAY' ? 'Public holiday' : null);
+      const holiday = (holidaysByYmd.get(ymd) || []).find((h) => !h.siteId || h.siteId === emp.siteId)?.name || (rec?.status === 'PUBLIC_HOLIDAY' ? 'Public holiday' : null);
       const onLeave = empLeaves.some((l) => l.startDate.getTime() <= dayMs + DAY_MS - 1 && l.endDate.getTime() >= dayMs) || rec?.status === 'ON_LEAVE';
       const isPast = dayMs < todayMs;
       const isToday = dayMs === todayMs;

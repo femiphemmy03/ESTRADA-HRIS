@@ -331,21 +331,27 @@ router.get('/holidays', requireRole(...SUMMARY_ROLES), async (req, res, next) =>
     const year = Number(req.query.year) || Number(lagosYmd(new Date()).slice(0, 4));
     const start = parseLagosDateParam(`${year}-01-01`);
     const end = parseLagosDateParam(`${year + 1}-01-01`);
-    const rows = await prisma.publicHoliday.findMany({ where: { date: { gte: start, lt: end } }, orderBy: { date: 'asc' } });
-    res.json({ holidays: rows.map((h) => ({ id: h.id, name: h.name, date: lagosYmd(h.date) })) });
+    const rows = await prisma.publicHoliday.findMany({
+      where: { date: { gte: new Date(start.getTime() - 86_400_000), lt: new Date(end.getTime() + 86_400_000) } },
+      orderBy: { date: 'asc' },
+    });
+    res.json({ holidays: rows.map((h) => ({ id: h.id, name: h.name, date: lagosYmd(h.date), siteId: h.siteId || null })).filter((h) => h.date.startsWith(String(year))) });
   } catch (err) { next(err); }
 });
 
+// siteId empty = company-wide; otherwise the holiday applies to that site only.
 router.post('/holidays', requireRole(...EDIT_ROLES), async (req, res, next) => {
   try {
-    const { date, name } = z.object({ date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/), name: z.string().min(1).max(100) }).parse(req.body);
-    const holiday = await prisma.publicHoliday.upsert({
-      where: { date: parseLagosDateParam(date) },
-      update: { name },
-      create: { date: parseLagosDateParam(date), name, createdById: req.user.id },
-    });
-    await logActivity({ actorUserId: req.user.id, action: 'ATTENDANCE_HOLIDAY_SET', module: 'ATTENDANCE', description: `Public holiday "${name}" set for ${date}` });
-    res.status(201).json({ holiday: { id: holiday.id, name: holiday.name, date } });
+    const { date, name, siteId } = z.object({ date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/), name: z.string().min(1).max(100), siteId: z.string().optional().nullable() }).parse(req.body);
+    const day = parseLagosDateParam(date);
+    const site = siteId || null;
+    const sameDay = await prisma.publicHoliday.findMany({ where: { siteId: site, date: { gte: new Date(day.getTime() - 86_400_000), lt: new Date(day.getTime() + 2 * 86_400_000) } } });
+    const existing = sameDay.find((h) => lagosYmd(h.date) === date);
+    const holiday = existing
+      ? await prisma.publicHoliday.update({ where: { id: existing.id }, data: { name } })
+      : await prisma.publicHoliday.create({ data: { date: day, name, siteId: site } });
+    await logActivity({ actorUserId: req.user.id, action: 'ATTENDANCE_HOLIDAY_SET', module: 'ATTENDANCE', description: `Public holiday "${name}" set for ${date}${site ? ' (one site)' : ' (all sites)'}` });
+    res.status(201).json({ holiday: { id: holiday.id, name: holiday.name, date, siteId: site } });
   } catch (err) { next(err); }
 });
 

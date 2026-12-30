@@ -551,7 +551,11 @@ function Holidays({ canEdit }) {
   const [rows, setRows] = useState([]);
   const [date, setDate] = useState('');
   const [name, setName] = useState('');
+  const [siteId, setSiteId] = useState('');
+  const [sites, setSites] = useState([]);
   const [error, setError] = useState('');
+
+  useEffect(() => { api.get('/clients/sites/all').then((r) => setSites(r.data.sites)).catch(() => {}); }, []);
 
   async function load() {
     try {
@@ -567,7 +571,7 @@ function Holidays({ canEdit }) {
     e.preventDefault();
     setError('');
     try {
-      await api.post('/attendance/holidays', { date, name });
+      await api.post('/attendance/holidays', { date, name, siteId: siteId || undefined });
       setDate('');
       setName('');
       load();
@@ -578,7 +582,7 @@ function Holidays({ canEdit }) {
 
   return (
     <div className="space-y-4">
-      <p className="text-sm text-slate-500 dark:text-slate-400 max-w-2xl">Public holidays are never counted as absences in the monthly summary. They apply company-wide.</p>
+      <p className="text-sm text-slate-500 dark:text-slate-400 max-w-2xl">Public holidays are never counted as absences in the monthly summary. A holiday applies to all sites, or only to the site you choose.</p>
       {error && <div className="bg-red-50 dark:bg-red-900/30 text-red-600 text-sm px-3 py-2 rounded-lg">{error}</div>}
       <div className="card p-4 flex flex-wrap items-end gap-3">
         <div><label className="label">Year</label><input type="number" className="input w-24" value={year} onChange={(e) => setYear(Number(e.target.value))} /></div>
@@ -586,22 +590,30 @@ function Holidays({ canEdit }) {
           <form onSubmit={add} className="flex flex-wrap items-end gap-3 ml-auto">
             <div><label className="label">Date</label><input required type="date" className="input" value={date} onChange={(e) => setDate(e.target.value)} /></div>
             <div><label className="label">Holiday</label><input required className="input w-56" placeholder="e.g. Independence Day" value={name} onChange={(e) => setName(e.target.value)} /></div>
+            <div>
+              <label className="label">Applies to</label>
+              <select className="input" value={siteId} onChange={(e) => setSiteId(e.target.value)}>
+                <option value="">All sites</option>
+                {sites.map((st) => <option key={st.id} value={st.id}>{st.client?.name} — {st.name}</option>)}
+              </select>
+            </div>
             <button type="submit" className="btn-primary">Add holiday</button>
           </form>
         )}
       </div>
       <div className="card overflow-x-auto">
         <table className="w-full text-sm">
-          <thead className="bg-slate-50 dark:bg-slate-800/50 text-slate-500 text-left"><tr><th className="px-4 py-2">Date</th><th className="px-4 py-2">Holiday</th>{canEdit && <th />}</tr></thead>
+          <thead className="bg-slate-50 dark:bg-slate-800/50 text-slate-500 text-left"><tr><th className="px-4 py-2">Date</th><th className="px-4 py-2">Holiday</th><th className="px-4 py-2">Applies to</th>{canEdit && <th />}</tr></thead>
           <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
             {rows.map((h) => (
               <tr key={h.id}>
                 <td className="px-4 py-2">{new Date(`${h.date}T12:00:00+01:00`).toLocaleDateString('en-GB', { timeZone: TZ, weekday: 'long', day: '2-digit', month: 'long', year: 'numeric' })}</td>
                 <td className="px-4 py-2">{h.name}</td>
+                <td className="px-4 py-2 text-xs">{h.siteId ? (sites.find((st) => st.id === h.siteId) ? `${sites.find((st) => st.id === h.siteId).client?.name} — ${sites.find((st) => st.id === h.siteId).name}` : 'One site') : 'All sites'}</td>
                 {canEdit && <td className="px-4 py-2 text-right"><button onClick={async () => { await api.delete(`/attendance/holidays/${h.id}`); load(); }} className="text-xs text-red-600">Remove</button></td>}
               </tr>
             ))}
-            {rows.length === 0 && <tr><td className="px-4 py-6 text-slate-400" colSpan={3}>No holidays set for {year}.</td></tr>}
+            {rows.length === 0 && <tr><td className="px-4 py-6 text-slate-400" colSpan={4}>No holidays set for {year}.</td></tr>}
           </tbody>
         </table>
       </div>

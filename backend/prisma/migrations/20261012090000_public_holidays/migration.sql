@@ -1,13 +1,3 @@
--- CreateTable
-CREATE TABLE "PublicHoliday" (
-    "id" TEXT NOT NULL,
-    "date" TIMESTAMP(3) NOT NULL,
-    "name" TEXT NOT NULL,
-    "createdById" TEXT,
-    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
-
-    CONSTRAINT "PublicHoliday_pkey" PRIMARY KEY ("id")
-);
-
--- CreateIndex
-CREATE UNIQUE INDEX "PublicHoliday_date_key" ON "PublicHoliday"("date");
+-- No schema change: the PublicHoliday table already exists (created in the initial migration).
+-- This file is intentionally empty of SQL so that a previously copied version of this migration cannot fail.
+SELECT 1;
